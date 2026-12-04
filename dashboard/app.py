@@ -304,6 +304,11 @@ def display_number(value, suffix="%", digits=1):
         return "Unavailable"
 
 
+def network_state_style(value):
+    """Map a measured network boolean to a clear, non-inferential UI state."""
+    return "success" if value is True else "error" if value is False else "warning"
+
+
 def show_processes(data, key):
     if isinstance(data, list) and data:
         st.dataframe(data[:8], width="stretch", hide_index=True)
@@ -1405,24 +1410,86 @@ for subsystem, title in page_subsystems.get(active_page, []):
             if isinstance(snapshot.get("disk"), (int, float)) and snapshot["disk"] >= 90: st.warning("Disk space is above the configured warning threshold.")
             st.caption("Cleanup support is preview-only; this dashboard does not delete files.")
         elif subsystem == "Network":
-            n = snapshot["network"]; c = st.columns(4)
-            c[0].metric("Internet", "Unavailable" if n.get("internet_reachable") is None else "Connected" if n.get("internet_reachable") else "Offline")
-            c[1].metric("DNS", "Unavailable" if n.get("dns_working") is None else "Working" if n.get("dns_working") else "Failing")
-            c[2].metric("Latency", f"{n.get('latency_ms') if n.get('latency_ms') is not None else '—'} ms")
-            c[3].metric("Packet loss", f"{n.get('packet_loss_pct', '—')}%")
-            st.caption(f"Local connectivity: {'Available' if n.get('local_connectivity') is True else 'Unavailable' if n.get('local_connectivity') is False else 'Not measured'} · Default gateway: {n.get('default_gateway') or 'Unavailable'} · Gateway ping: {'Responded' if n.get('gateway_reachable') is True else 'No response' if n.get('gateway_reachable') is False else 'Not measured'}")
+            n = snapshot.get("network") or {}
+            internet = n.get("internet_reachable")
+            dns_ok = n.get("dns_working")
+
+            st.markdown("### A. Internet Status")
+            internet_cols = st.columns([3, 1])
+            internet_style = network_state_style(internet)
+            if internet_style == "success":
+                internet_cols[0].success("Online - AutoHeal can reach an internet test target.")
+            elif internet_style == "error":
+                internet_cols[0].error("Offline - AutoHeal could not reach an internet test target.")
+            else:
+                internet_cols[0].warning("Unavailable - Internet status was not measured.")
+            internet_cols[1].metric("Connection status", "Online" if internet is True else "Offline" if internet is False else "Unavailable")
+            if internet_cols[1].button("Refresh connectivity", key="network_center_refresh"):
+                try:
+                    st.session_state.snapshot = collect_snapshot()
+                    st.rerun()
+                except Exception as error:
+                    st.warning(f"Connectivity refresh could not complete ({type(error).__name__}); the previous results remain visible.")
+
+            st.markdown("### B. DNS Status")
+            dns_cols = st.columns(3)
+            dns_style = network_state_style(dns_ok)
+            if dns_style == "success":
+                dns_cols[0].success("Working - Names can be translated into network addresses.")
+            elif dns_style == "error":
+                dns_cols[0].error("Failed - Name lookup did not succeed.")
+            else:
+                dns_cols[0].warning("Unavailable - DNS status was not measured.")
             dns = n.get("dns_configuration") or {}
-            st.write("Configured DNS:", ", ".join(dns.get("servers", [])) or "Unavailable")
-            st.write("DNS adapter:", dns.get("adapter", "Unavailable"))
+            dns_cols[1].metric("Configured DNS server", ", ".join(dns.get("servers") or []) or "Unavailable")
+            dns_cols[2].metric("DNS adapter", dns.get("adapter") or "Unavailable")
+            with st.expander("DNS diagnostic details", expanded=False):
+                st.caption("DNS (Domain Name System) looks up website names to find their network addresses.")
+                checks = dns.get("checks") or []
+                if checks:
+                    st.dataframe([{"Server": item.get("server", "Unavailable"), "Responding": "Yes" if item.get("resolves") is True else "No" if item.get("resolves") is False else "Not measured"} for item in checks if isinstance(item, dict)], width="stretch", hide_index=True)
+                else:
+                    st.caption("No per-server DNS check details were returned.")
+                st.write("DNS configuration:", dns if dns else "Unavailable")
+
+            st.markdown("### C. Connection Quality")
+            quality_cols = st.columns(4)
+            quality_cols[0].metric("Latency", f"{n.get('latency_ms')} ms" if n.get("latency_ms") is not None else "Unavailable", help="Time for a probe to reach a test target and return; lower is usually faster.")
+            quality_cols[1].metric("Packet loss", f"{n.get('packet_loss_pct')}%" if n.get("packet_loss_pct") is not None else "Unavailable", help="Share of network probes that did not reach a target.")
+            gateway = n.get("gateway_reachable")
+            quality_cols[2].metric("Gateway ping", "Responded" if gateway is True else "No response" if gateway is False else "Unavailable", help="The gateway connects your local network to other networks. Some gateways block ping.")
+            local = n.get("local_connectivity")
+            quality_cols[3].metric("Local connectivity", "Available" if local is True else "Unavailable" if local is False else "Not measured", help="Whether an active network adapter has a usable local address.")
+            st.caption(f"Default gateway: {n.get('default_gateway') or 'Unavailable'}")
+            with st.expander("Connection test details", expanded=False):
+                targets = n.get("targets") or []
+                if targets:
+                    st.dataframe([{"Test target": item.get("host", "Unavailable"), "Status": "Reached" if item.get("reachable") is True else "No response", "Successful probes": item.get("successes"), "Probes": item.get("attempts")} for item in targets if isinstance(item, dict)], width="stretch", hide_index=True)
+                else:
+                    st.caption("No connection test details were returned.")
+
+            st.markdown("### D. Network Adapters")
             adapters = n.get("adapter_states") or n.get("active_adapters") or []
-            st.write("Adapters and connection details:")
-            fields = ("name", "status", "physical", "interface_description", "mac_address",
-                      "link_speed", "ipv4_addresses", "ipv6_addresses", "ipv4_gateways", "dns_servers")
-            display_adapters = [{key: item.get(key) for key in fields if item.get(key) is not None}
-                                for item in adapters]
-            st.dataframe(display_adapters, width="stretch", hide_index=True) if display_adapters else st.info("No adapter details reported.")
+            fields = ("name", "status", "physical", "virtual", "interface_description", "mac_address", "link_speed", "ipv4_addresses", "ipv6_addresses", "ipv4_gateways", "dns_servers")
+            display_adapters = []
+            for item in adapters:
+                if not isinstance(item, dict):
+                    continue
+                row = {key: item[key] for key in fields if item.get(key) is not None}
+                if "physical" in row or "virtual" in row:
+                    row["type"] = "Physical" if row.get("physical") is True else "Virtual" if row.get("virtual") is True or row.get("physical") is False else "Unknown"
+                    row.pop("physical", None)
+                    row.pop("virtual", None)
+                display_adapters.append(row)
+            if display_adapters:
+                st.dataframe(display_adapters, width="stretch", hide_index=True)
+            else:
+                st.info("No adapter details are available for this check.")
+            st.caption("An adapter is the hardware or software interface that connects this device to a network.")
             if n.get("adapter_errors"):
-                st.caption("Some adapter details are unavailable: " + "; ".join(n["adapter_errors"]))
+                with st.expander("Adapter diagnostic details", expanded=False):
+                    for message in n["adapter_errors"]:
+                        st.caption(str(message))
             os_scan = st.session_state.get("os_repair_scan") or {}
             event_report = (os_scan.get("report") or {}).get("event_logs") or {}
             render_network_diagnosis(n, event_report.get("events") or [])
