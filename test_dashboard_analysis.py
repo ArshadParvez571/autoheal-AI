@@ -2,7 +2,7 @@
 import unittest
 from unittest.mock import patch
 
-from dashboard.analysis import analyze_general, analyze_subsystem
+from dashboard.analysis import EXTRA_TOOLS_FOR_SUBSYSTEM, analyze_general, analyze_subsystem
 
 
 class DashboardAnalysisTests(unittest.TestCase):
@@ -34,6 +34,7 @@ class DashboardAnalysisTests(unittest.TestCase):
             ],
             "preview_temp_cleanup": {"file_count": 4, "potential_space_mb": 31.5},
             "analyze_network": self.snapshot["network"],
+            "analyze_ram_workload": {"startup_apps": [], "background_apps": [], "browsers": [], "errors": []},
         }
 
     def _exercise_subsystem(self, subsystem, tool, expected_issue, action, evidence_key):
@@ -49,20 +50,27 @@ class DashboardAnalysisTests(unittest.TestCase):
                     "target_pid": 4310 if subsystem == "CPU" else 5010 if subsystem == "RAM" else None,
                     "target_process": "worker.exe" if subsystem == "CPU" else "chrome.exe" if subsystem == "RAM" else None}
         with patch("agent.agent_controller.execute_investigation", side_effect=fake_investigation), \
-             patch("agent.agent_controller.decide_healing_actions", return_value=[decision]) as decide:
+             patch("agent.agent_controller.decide_healing_actions", return_value=[decision]) as decide, \
+             patch("agent.agent_controller.validate_decision",  # mocked decider = pre-validated
+                   side_effect=lambda d, *a, **k: d), \
+             patch("healing.safety_gate._is_admin", new=lambda: True):  # plumbing test, not the gate
             result = analyze_subsystem(self.snapshot, subsystem)
 
-        self.assertEqual(executed, [tool])
+        # RAM also collects the read-only workload evidence its AI-proposable repairs need.
+        self.assertEqual(executed, [tool, *EXTRA_TOOLS_FOR_SUBSYSTEM.get(subsystem, ())])
         self.assertEqual(result["evidence"][evidence_key], self.evidence[tool])
         self.assertEqual(result["decisions"][0]["selected_action"], action)
         self.assertEqual(result["decisions"][0]["issue"], expected_issue)
         scoped_input = decide.call_args.args[0]
         metric_key = {"CPU": "cpu", "RAM": "ram", "Disk": "disk", "Network": "network"}[subsystem]
-        self.assertEqual(set(scoped_input), {"issues", metric_key})
+        # Python history summary is added, but scoped to this subsystem's issue only.
+        self.assertEqual(set(scoped_input), {"issues", metric_key, "history_context"})
+        self.assertEqual(list(scoped_input["history_context"]["issues"]), [expected_issue])
         self.assertEqual(scoped_input["issues"], [expected_issue])
         self.assertEqual(decide.call_args.args[1], [
-            {"tool": tool, "result": {"status": "completed", "tool": tool,
-                                       "result": self.evidence[tool]}}
+            {"tool": name, "result": {"status": "completed", "tool": name,
+                                       "result": self.evidence[name]}}
+            for name in (tool, *EXTRA_TOOLS_FOR_SUBSYSTEM.get(subsystem, ()))
         ])
         self.assertIn(f"{subsystem} cause", result["diagnosis"])
         return result

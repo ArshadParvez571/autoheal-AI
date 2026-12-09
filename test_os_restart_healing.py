@@ -110,6 +110,9 @@ class WindowsRestartHealingTests(unittest.TestCase):
             "event_logs": {"events": source, "summary": {"Critical": 1, "Error": 1}},
             "restart": {"restart_required": False, "reasons": []},
             "os": {"system_boot_time": "2026-12-01T10:00:00Z"},
+            # A start needs current evidence that the service should be running.
+            "services": {"services": [{"name": "wuauserv", "status": "Stopped", "healthy": False,
+                                       "start_type": "automatic", "state_expectation": "should_run"}]},
         })
         response = type("Response", (), {"choices": [type("Choice", (), {
             "message": type("Message", (), {

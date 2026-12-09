@@ -132,7 +132,7 @@ class DashboardOSRepairsTests(unittest.TestCase):
         self.assertTrue(all(item["security_diagnosis"]["nearby_restart_incidents"]
                             for item in security_cards))
 
-    def test_service_findings_merge_failure_and_startup_history_and_keep_approved_bits_start(self):
+    def test_service_findings_merge_failure_and_startup_history_without_idle_bits_start(self):
         failure = {"source": "Service Control Manager", "event_id": 7031,
                    "timestamp": "2026-12-01T10:00:00Z", "severity": "Error",
                    "message": "The Background Intelligent Transfer Service service terminated unexpectedly."}
@@ -159,10 +159,9 @@ class DashboardOSRepairsTests(unittest.TestCase):
         self.assertEqual(intelligence["failure_count"], 1)
         self.assertEqual(len(intelligence["startup_type_changes"]), 2)
         self.assertTrue(intelligence["missing_recovery_actions"])
-        self.assertEqual([item["selected_action"] for item in scan["proposals"]], ["start_windows_service"])
-        assignments = assign_os_proposals(scan["issues"], scan["proposals"])
-        self.assertEqual(len(assignments), 1)
-        self.assertEqual(next(iter(assignments.values())), scan["proposals"][0])
+        # Idle Manual BITS: history is still shown, but no start is proposed.
+        self.assertEqual(scan["proposals"], [])
+        self.assertEqual(assign_os_proposals(scan["issues"], scan["proposals"]), {})
         self.assertFalse(any(item["category"] == "Event log" for item in scan["issues"]))
 
     def test_low_space_proposes_only_existing_approved_temp_cleanup_after_preview(self):
@@ -282,7 +281,8 @@ class DashboardOSRepairsTests(unittest.TestCase):
         report = {
             "services": {"services": [{
                 "name": "wuauserv", "display_name": "Windows Update",
-                "status": "Stopped", "healthy": False, "start_type": "manual",
+                "status": "Stopped", "healthy": False, "start_type": "automatic",
+                "state_expectation": "should_run",
             }]},
             "device_health": {"devices": [{
                 "name": "USB Input Device", "device_class": "HIDClass",
@@ -314,7 +314,7 @@ class DashboardOSRepairsTests(unittest.TestCase):
         unknown = next(item for item in scan["issues"] if item["target"] == "Unknown Provider")
         self.assertTrue(unknown["diagnosis_only"])
 
-    def test_stopped_optional_service_monitoring_becomes_dashboard_candidate(self):
+    def test_stopped_idle_manual_service_is_shown_but_never_offered_a_start(self):
         from monitoring import os_services
 
         class MockService:
@@ -337,16 +337,12 @@ class DashboardOSRepairsTests(unittest.TestCase):
                         "history": {"status": "no_restart_history"}},
             "errors": [],
         })
-        self.assertEqual(len(scan["proposals"]), 1)
+        self.assertEqual(scan["proposals"], [])
         issue = scan["issues"][0]
-        self.assertFalse(issue["diagnosis_only"])
+        self.assertTrue(issue["diagnosis_only"])
         self.assertIsNone(issue["severity"])
         self.assertIn("may be normal when idle", issue["status"])
-        self.assertEqual(os_repair_action_label(scan["proposals"][0]), "Start BITS Service")
-        self.assertIn(
-            "This service is stopped. It may be normal when idle. Starting it is available as an approved action.",
-            issue["rule_based_explanation"],
-        )
+        self.assertIn("no start is proposed", issue["rule_based_explanation"])
 
     def test_service_candidate_respects_allowlist_start_type_and_cooldown(self):
         from healing import os_service_healing
@@ -366,9 +362,15 @@ class DashboardOSRepairsTests(unittest.TestCase):
                         "history": {"status": "no_restart_history"}},
             "errors": [],
         })
-        self.assertFalse(scan["proposals"])
+        # Never a start for a disabled, idle, unlisted or cooled-down service.
+        self.assertFalse([item for item in scan["proposals"]
+                          if item["selected_action"] == os_service_healing.ACTION])
+        # The disabled allowlisted service only gets the separate, approval-gated
+        # startup-type restore (it is not started).
+        self.assertEqual([(item["selected_action"], item["target_process"]) for item in scan["proposals"]],
+                         [("restore_service_startup_type", "W32Time")])
         self.assertEqual([item["target"] for item in scan["issues"]
-                          if item.get("category") == "Windows service"], ["BITS", "EventLog"])
+                          if item.get("category") == "Windows service"], ["BITS", "W32Time", "EventLog"])
         self.assertTrue(next(item for item in scan["issues"] if item["target"] == "BITS")["diagnosis_only"])
 
     def test_unapproved_or_wrong_target_os_action_never_reaches_healer(self):

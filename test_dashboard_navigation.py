@@ -26,6 +26,7 @@ class DashboardNavigationTests(unittest.TestCase):
         names = [item[0] for item in pages]
         self.assertEqual(names, [
             "Overview", "System Monitoring", "Process Manager", "Network Center",
+            "CPU Management", "RAM Management", "Disk Management",
             "AI Operations", "OS Repairs", "History & Logs", "Settings",
         ])
         for page in names:
@@ -88,6 +89,9 @@ class DashboardNavigationTests(unittest.TestCase):
             "navigate_system_monitoring": "Resource trends",
             "navigate_process_manager": "Process Manager",
             "navigate_network_center": "Connectivity",
+            "navigate_cpu_management": "CPU Management",
+            "navigate_ram_management": "RAM Management",
+            "navigate_disk_management": "Disk Management",
             "navigate_ai_operations": "AI operations and investigations",
             "navigate_os_repairs": "OS Repairs",
             "navigate_history_logs": "History & Logs",

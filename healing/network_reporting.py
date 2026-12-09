@@ -17,24 +17,97 @@ STOP_REASON_LABELS = {
     ),
     "action_blocked": "Action blocked",
     "manual_intervention_required": "Manual intervention required",
+    "execution_status_unknown": "Network recovered; repair execution status is unknown",
 }
+
+
+def attempt_execution_metadata(attempt):
+    """Return tri-state execution facts for one normalized attempt."""
+    attempt = attempt if isinstance(attempt, dict) else {}
+    details = attempt.get("outcome_details") or attempt.get("outcome") or attempt.get("repair_result") or {}
+    details = details if isinstance(details, dict) else {}
+    step = details.get("step") or {}
+    step = step if isinstance(step, dict) else {}
+
+    attempted = details.get("attempted")
+    if not isinstance(attempted, bool):
+        attempted = None
+    command_executed = attempt.get("command_executed")
+    if not isinstance(command_executed, bool):
+        if isinstance(attempted, bool):
+            command_executed = attempted
+        elif step.get("status") in {"done", "failed"}:
+            command_executed = True
+        elif step.get("status") in {"skipped", "blocked"}:
+            command_executed = False
+        else:
+            command_executed = None
+
+    action_succeeded = details.get("action_succeeded")
+    command_result = attempt.get("command_execution_result") or {}
+    if not isinstance(action_succeeded, bool):
+        candidate = command_result.get("succeeded") if isinstance(command_result, dict) else None
+        if isinstance(candidate, bool):
+            action_succeeded = candidate
+        elif step.get("status") == "done":
+            action_succeeded = True
+        elif step.get("status") in {"failed", "skipped", "blocked"}:
+            action_succeeded = False
+        else:
+            action_succeeded = None
+
+    verification_performed = details.get("verification_performed")
+    if not isinstance(verification_performed, bool):
+        verification_performed = None
+    return {
+        "attempted": attempted,
+        "command_executed": command_executed,
+        "action_succeeded": action_succeeded,
+        "verification_performed": verification_performed,
+        "verification_result": details.get("verification_result"),
+    }
+
+
+def network_execution_summary(attempts):
+    """Aggregate tri-state facts without turning missing values into No."""
+    if not isinstance(attempts, list):
+        return {key: None for key in (
+            "attempted", "command_executed", "action_succeeded", "verification_performed",
+        )}
+    if not attempts:
+        return {key: False for key in (
+            "attempted", "command_executed", "action_succeeded", "verification_performed",
+        )}
+    metadata = [attempt_execution_metadata(item) for item in attempts]
+
+    def aggregate(key):
+        values = [item[key] for item in metadata]
+        if any(value is True for value in values):
+            return True
+        if values and all(value is False for value in values):
+            return False
+        return None
+
+    return {key: aggregate(key) for key in (
+        "attempted", "command_executed", "action_succeeded", "verification_performed",
+    )}
 
 
 def _command_result(result):
     step = result.get("step") or {}
     status = step.get("status") or result.get("command_status") or result.get("status", "unknown")
     succeeded = result.get("action_succeeded")
-    if succeeded is None:
-        succeeded = status == "done"
+    if not isinstance(succeeded, bool):
+        succeeded = True if status == "done" else False if status in {"failed", "skipped", "blocked"} else None
     return {
         "status": status,
-        "succeeded": bool(succeeded),
+        "succeeded": succeeded,
         "detail": step.get("detail") or result.get("reason") or result.get("message", ""),
     }
 
 
 def _normalize_attempt(entry, index):
-    result = entry.get("outcome") or entry.get("repair_result") or {}
+    result = entry.get("outcome_details") or entry.get("outcome") or entry.get("repair_result") or {}
     decision = entry.get("decision") or {}
     before = entry.get("network_before") or result.get("network_before") or {}
     after = entry.get("network_after") or result.get("network_after") or before
@@ -51,10 +124,15 @@ def _normalize_attempt(entry, index):
         "reason": entry.get("reason") or decision.get("reason", ""),
         "validation_passed": bool(validation_passed),
         "blocked": blocked,
-        "command_executed": bool(
-            result.get("attempted")
-            or (result.get("step") or {}).get("status") in {"done", "failed"}
+        "command_executed": (
+            result.get("attempted") if isinstance(result.get("attempted"), bool)
+            else True if (result.get("step") or {}).get("status") in {"done", "failed"}
+            else False if (result.get("step") or {}).get("status") in {"skipped", "blocked"}
+            else None
         ),
+        "attempted": result.get("attempted") if isinstance(result.get("attempted"), bool) else None,
+        "action_succeeded": result.get("action_succeeded") if isinstance(result.get("action_succeeded"), bool) else command["succeeded"],
+        "verification_performed": result.get("verification_performed") if isinstance(result.get("verification_performed"), bool) else None,
         "command_execution_result": command,
         "dns_configuration_changed": bool(
             result.get("dns_configuration_changed")
@@ -65,19 +143,14 @@ def _normalize_attempt(entry, index):
         "dns_servers_after": (result.get("step") or {}).get("dns_servers_after", []),
         "rollback_attempted": bool((result.get("step") or {}).get("rollback_attempted")),
         "rollback_verified": (result.get("step") or {}).get("rollback_verified"),
-        "dns_recovered": bool(
-            not before.get("dns_working") and after.get("dns_working")
-        ),
-        "network_recovered": bool(not after.get("problems")),
+        "dns_recovered": (not before["dns_working"] and after["dns_working"])
+            if isinstance(before.get("dns_working"), bool) and isinstance(after.get("dns_working"), bool) else None,
+        "network_recovered": not after["problems"] if isinstance(after.get("problems"), list) else None,
         "network_health_before": before,
         "network_health_after": after,
-        "network_health_improved": bool(
-            entry.get("network_improved", result.get("network_improved", False))
-        ),
-        "internet_connectivity_recovered": bool(
-            not before.get("internet_reachable")
-            and after.get("internet_reachable")
-        ),
+        "network_health_improved": entry.get("network_improved", result.get("network_improved")),
+        "internet_connectivity_recovered": (not before["internet_reachable"] and after["internet_reachable"])
+            if isinstance(before.get("internet_reachable"), bool) and isinstance(after.get("internet_reachable"), bool) else None,
         # Retain source details for logs and future dashboard views.
         "source": entry.get("source", "online_ai"),
         "outcome_details": result,
@@ -103,12 +176,20 @@ def finalize_network_healing_report(raw, healing_mode=None):
     recovered = bool(initial.get("problems")) and final_healthy
     improved = bool(raw.get("network_improved", False))
     successful_repair = any(
-        item["command_executed"]
+        item["command_executed"] is True
         and item["command_execution_result"]["succeeded"]
-        and item["outcome_details"].get("action_succeeded")
+        and item["outcome_details"].get("action_succeeded") is True
         for item in attempts
     )
-    repair_attempted = any(item["command_executed"] for item in attempts)
+    repair_attempted = any(item["command_executed"] is True for item in attempts)
+    execution_unknown = any(
+        item["command_executed"] is None
+        or (item["command_executed"] is True and (
+            item["action_succeeded"] is None
+            or item["command_execution_result"].get("succeeded") is None
+        ))
+        for item in attempts
+    )
 
     if initially_healthy:
         outcome = "skipped"
@@ -116,7 +197,9 @@ def finalize_network_healing_report(raw, healing_mode=None):
         if successful_repair:
             outcome = "recovered"
         elif repair_attempted:
-            outcome = "recovered_after_failed_attempt"
+            outcome = "recovered_execution_unknown" if execution_unknown else "recovered_after_failed_attempt"
+        elif execution_unknown:
+            outcome = "recovered_execution_unknown"
         else:
             outcome = "recovered_without_repair"
     elif improved:
@@ -136,6 +219,8 @@ def finalize_network_healing_report(raw, healing_mode=None):
             stop_code = (
                 "network_recovered"
                 if successful_repair
+                else "execution_status_unknown"
+                if execution_unknown
                 else "network_healthy_after_failed_attempt"
                 if repair_attempted
                 else "network_resolved_without_repair"
@@ -156,7 +241,8 @@ def finalize_network_healing_report(raw, healing_mode=None):
             stop_code = "maximum_attempts_reached"
     elif recovered and not successful_repair:
         stop_code = (
-            "network_healthy_after_failed_attempt"
+            "execution_status_unknown"
+            if execution_unknown else "network_healthy_after_failed_attempt"
             if repair_attempted else "network_resolved_without_repair"
         )
 

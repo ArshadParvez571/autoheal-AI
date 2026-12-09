@@ -8,6 +8,7 @@ from unittest.mock import patch
 from dashboard.healing_results import (
     render_cpu_result, render_ram_result, render_network_result,
 )
+from healing.network_reporting import finalize_network_healing_report, network_execution_summary
 
 
 class FakeStreamlit:
@@ -83,17 +84,127 @@ class DashboardHealingResultTests(unittest.TestCase):
             self.assertIn("mock reason", rendered)
 
     def test_network_display_success_failure_partial_and_unverified(self):
-        text = self._render(render_network_result, self.network)
+        successful = finalize_network_healing_report({
+            "network_before": {"problems": ["DNS failure"], "dns_working": False,
+                               "wifi_radio": "Off", "adapter_states": [{"name": "Wi-Fi"}]},
+            "network_after": {"problems": [], "dns_working": True,
+                              "wifi_radio": "On", "adapter_states": [{"name": "Wi-Fi"}]},
+            "attempts": [{"action": "restore_dns_server", "network_before": {"problems": ["DNS failure"]},
+                          "network_after": {"problems": []}, "outcome": {
+                              "status": "recovered", "attempted": True,
+                              "action_succeeded": True, "verification_performed": True,
+                              "verification_result": "healthy",
+                              "step": {"status": "done", "adapter": "Wi-Fi"},
+                          }}],
+        })
+        record = {**self.network, "outcome": successful}
+        text = self._render(render_network_result, record)
         self.assertIn("Network Healing Results", text)
-        self.assertIn("Success", text)
+        self.assertIn("Repair executed successfully: Yes", text)
+        self.assertIn("Command executed: Yes", text)
+        self.assertIn("Verification performed: Yes", text)
         self.assertIn("Wi-Fi", text)
         self.assertIn("Off / On", text)
-        self.assertIn("Connectivity restored: Yes", text)
+        self.assertIn("Network recovered: Yes", text)
         for status in ("failed", "improved", "unknown"):
             record = {**self.network, "outcome": {"status": status, "reason": "mock reason"}}
             rendered = self._render(render_network_result, record)
-            self.assertIn({"failed": "Failed", "improved": "Partial", "unknown": "Unverified"}[status], rendered)
+            self.assertIn({"failed": "Failed", "improved": "Improved", "unknown": "Unknown"}[status], rendered)
             self.assertIn("mock reason", rendered)
+
+    def test_network_recovery_classifications_keep_execution_states_separate(self):
+        before = {"problems": ["DNS failure"], "dns_working": False}
+        after = {"problems": [], "dns_working": True}
+        failed = finalize_network_healing_report({
+            "network_before": before, "network_after": after,
+            "attempts": [{"action": "restore_dns_server", "network_before": before,
+                          "network_after": after, "outcome": {
+                              "status": "failed", "attempted": True,
+                              "action_succeeded": False, "verification_performed": True,
+                              "verification_result": "healthy",
+                              "step": {"status": "failed"},
+                          }}],
+        })
+        self.assertEqual(failed["status"], "recovered_after_failed_attempt")
+        self.assertTrue(failed["network_recovered"])
+        self.assertFalse(network_execution_summary(failed["attempts"])["action_succeeded"])
+
+        without_repair = finalize_network_healing_report({
+            "network_before": before, "network_after": after, "attempts": [],
+        })
+        self.assertEqual(without_repair["status"], "recovered_without_repair")
+        self.assertTrue(without_repair["network_recovered"])
+        self.assertFalse(network_execution_summary(without_repair["attempts"])["command_executed"])
+
+    def test_missing_network_execution_metadata_remains_unknown(self):
+        report = finalize_network_healing_report({
+            "network_before": {"problems": ["DNS failure"]},
+            "network_after": {"problems": []},
+            "attempts": [{"action": "restore_dns_server", "outcome": {"status": "unknown"}}],
+        })
+        summary = network_execution_summary(report["attempts"])
+        self.assertEqual(report["status"], "recovered_execution_unknown")
+        self.assertIsNone(summary["attempted"])
+        self.assertIsNone(summary["command_executed"])
+        self.assertIsNone(summary["action_succeeded"])
+        self.assertIsNone(summary["verification_performed"])
+        text = self._render(render_network_result, {"outcome": report})
+        self.assertIn("Repair executed successfully: Unknown / Not recorded", text)
+        no_attempt_metadata = self._render(render_network_result, {
+            "outcome": {"status": "recovered_without_repair", "network_recovered": True,
+                        "final_network_healthy": True},
+        })
+        self.assertIn("Action attempted: Unknown / Not recorded", no_attempt_metadata)
+
+    def test_network_history_projects_each_attempt_without_cross_attribution(self):
+        from logs import system_logs
+        attempts = [
+            {"attempt_number": 1, "action_selected": "restore_dns_server",
+             "outcome_details": {"status": "failed", "attempted": True,
+                                 "action_succeeded": False, "verification_performed": True,
+                                 "verification_result": "problems_remain"}},
+            {"attempt_number": 2, "action_selected": "flush_dns",
+             "outcome_details": {"status": "recovered", "attempted": True,
+                                 "action_succeeded": True, "verification_performed": True,
+                                 "verification_result": "healthy"}},
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "history.json")
+            with patch.object(system_logs, "LOG_FILE", path):
+                system_logs.save_system_log(
+                    None, None, None, ["Network Issue"], "mock",
+                    [{"issue": "Network Issue", "action": "flush_dns", "status": "recovered"}],
+                    {"repair_result": {"action": "network_heal", "attempt_count": 2,
+                                       "attempts": attempts}},
+                )
+            with open(path, encoding="utf-8") as handle:
+                saved = json.load(handle)[0]
+                rows = saved["repair_results"]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["action"], "restore_dns_server")
+        self.assertFalse(rows[0]["command_succeeded"])
+        self.assertEqual(rows[0]["verification_outcome"], "problems_remain")
+        self.assertEqual(rows[1]["action"], "flush_dns")
+        self.assertTrue(rows[1]["command_succeeded"])
+        self.assertEqual(rows[1]["verification_outcome"], "healthy")
+        self.assertEqual(saved["agent_details"]["repair_result"]["attempts"], attempts)
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "unknown-history.json")
+            with patch.object(system_logs, "LOG_FILE", path):
+                system_logs.save_system_log(
+                    None, None, None, ["Network Issue"], "mock",
+                    [{"issue": "Network Issue", "action": "restore_dns_server"}],
+                    {"repair_result": {"action": "network_heal", "attempt_count": 1,
+                                       "attempts": [{"action_selected": "restore_dns_server",
+                                                     "outcome_details": {"status": "unknown"}}]}},
+                )
+            with open(path, encoding="utf-8") as handle:
+                unknown_row = json.load(handle)[0]["repair_results"][0]
+        self.assertIsNone(unknown_row["execution_attempted"])
+        self.assertIsNone(unknown_row["command_executed"])
+        self.assertIsNone(unknown_row["command_succeeded"])
+        self.assertIsNone(unknown_row["verification_performed"])
 
     def test_actual_result_is_saved_to_history_without_running_repair(self):
         from logs import system_logs

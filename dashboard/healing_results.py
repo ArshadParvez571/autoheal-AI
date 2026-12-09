@@ -1,11 +1,14 @@
 """Subsystem-specific healing result displays backed by execution results."""
 
+from healing.network_reporting import attempt_execution_metadata, network_execution_summary
+
 
 def _status(result):
     status = str((result or {}).get("status", "unknown")).lower()
     return {"completed": "Success", "recovered": "Success",
             "recovered_after_failed_attempt": "Partial",
             "recovered_without_repair": "Unverified", "improved": "Partial",
+            "recovered_execution_unknown": "Unverified",
             "partially_improved": "Partial", "no_improvement": "Unverified",
             "unknown": "Unverified", "not_verified": "Unverified",
             "manual_review": "Unverified", "skipped": "Unverified"}.get(
@@ -15,6 +18,10 @@ def _status(result):
 
 def _value(value):
     return "Unavailable" if value is None else value
+
+
+def _yes_no_unknown(value):
+    return "Yes" if value is True else "No" if value is False else "Unknown / Not recorded"
 
 
 def render_cpu_result(st, record):
@@ -76,7 +83,8 @@ def render_network_result(st, record):
     result = record.get("outcome") or {}
     before = result.get("initial_network_status") or result.get("network_before") or {}
     after = result.get("final_network_status") or result.get("network_after") or {}
-    attempts = result.get("attempts") or []
+    attempts_value = result.get("attempts")
+    attempts = attempts_value if isinstance(attempts_value, list) else []
     action = ", ".join(result.get("attempted_actions") or [a.get("action") or a.get("action_selected", "") for a in attempts if a.get("action") or a.get("action_selected")]) or result.get("action") or record.get("action")
     adapter_before = before.get("adapter_states") or []
     adapter_after = after.get("adapter_states") or []
@@ -84,10 +92,24 @@ def render_network_result(st, record):
     adapter_name = (result.get("affected_adapter") or step.get("adapter") or
                     next((a.get("name") for a in adapter_before + adapter_after if a.get("name")), None))
     st.subheader("Network Healing Results")
-    st.write(f"Outcome: **{_status(result)}**")
-    st.write(f"Repair action performed: {_value(action)}")
-    st.write(f"Action executed: {'Yes' if result.get('attempted') else 'No'}")
-    st.write(f"Command/action succeeded: {'Yes' if result.get('action_succeeded') else 'No'}")
+    classification = result.get("outcome") or result.get("status") or "unknown"
+    st.write(f"Healing outcome: **{str(classification).replace('_', ' ').title()}**")
+    st.write(f"Repair action(s) selected: {_value(action)}")
+    summary = network_execution_summary(attempts_value if isinstance(attempts_value, list) else None)
+    st.write(f"Action attempted: {_yes_no_unknown(summary['attempted'])}")
+    st.write(f"Command executed: {_yes_no_unknown(summary['command_executed'])}")
+    st.write(f"Repair executed successfully: {_yes_no_unknown(summary['action_succeeded'])}")
+    st.write(f"Verification performed: {_yes_no_unknown(summary['verification_performed'])}")
+    for index, attempt in enumerate(attempts, start=1):
+        metadata = attempt_execution_metadata(attempt)
+        selected = attempt.get("action_selected") or attempt.get("action") or "Unknown action"
+        st.write(
+            f"Attempt {attempt.get('attempt_number', index)} ({selected}): "
+            f"attempted {_yes_no_unknown(metadata['attempted'])}; "
+            f"command executed {_yes_no_unknown(metadata['command_executed'])}; "
+            f"action succeeded {_yes_no_unknown(metadata['action_succeeded'])}; "
+            f"verification performed {_yes_no_unknown(metadata['verification_performed'])}."
+        )
     st.write(f"Target adapter: {_value(adapter_name)}")
     cols = st.columns(4)
     cols[0].metric("Adapter state before / after", f"{adapter_before[0].get('status', 'Unavailable') if adapter_before else 'Unavailable'} / {adapter_after[0].get('status', 'Unavailable') if adapter_after else 'Unavailable'}")
@@ -97,9 +119,8 @@ def render_network_result(st, record):
     cols = st.columns(2)
     cols[0].metric("Latency before / after (ms)", f"{_value(before.get('latency_ms'))} / {_value(after.get('latency_ms'))}")
     cols[1].metric("Packet loss before / after (%)", f"{_value(before.get('packet_loss_pct'))} / {_value(after.get('packet_loss_pct'))}")
-    st.write(f"Connectivity restored: {'Yes' if result.get('network_recovered') is True else 'No' if result.get('network_recovered') is False else 'Unavailable'}")
-    verified = result.get("final_network_healthy")
-    st.write(f"Verification after action: {'Passed — network is healthy' if verified is True else 'Performed — problems remain' if verified is False and result.get('verification_performed') else 'Unavailable'}")
-    if _status(result) != "Success":
+    st.write(f"Network recovered: {_yes_no_unknown(result.get('network_recovered'))}")
+    st.write(f"Final network health: {_yes_no_unknown(result.get('final_network_healthy'))}")
+    if classification not in {"recovered", "recovered_without_repair", "recovered_after_failed_attempt"}:
         st.write(f"Failure reason: {_value(result.get('reason') or result.get('stop_reason') or result.get('message') or record.get('reason'))}")
 

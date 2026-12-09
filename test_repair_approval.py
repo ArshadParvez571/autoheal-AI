@@ -97,6 +97,7 @@ class RepairApprovalTests(unittest.TestCase):
         )
         self.assertEqual(wrong_target["status"], "awaiting_approval")
 
+    @patch("healing.safety_gate._is_admin", new=lambda: True)  # test runs without admin
     def test_approved_network_action_reaches_existing_dispatch(self):
         request = approved("flush_dns")
         with patch.object(
@@ -133,6 +134,8 @@ class RepairApprovalTests(unittest.TestCase):
         with fake_client as client, patch.object(
             agent_controller, "get_system_health_report", return_value={}
         ), patch.object(agent_controller, "decide_healing_actions", return_value=[decision]), \
+             patch.object(agent_controller, "validate_decision",  # mocked decider = pre-validated
+                          side_effect=lambda d, *a, **k: d), \
              patch.object(auto_repair, "reduce_process_priority") as execute:
             client.chat.completions.create.return_value.choices = [
                 type("Choice", (), {"message": type("Message", (), {

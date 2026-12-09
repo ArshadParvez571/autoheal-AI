@@ -1,7 +1,7 @@
 """Mock-only tests for DNS diagnosis and configuration repair."""
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from agent import agent_controller as controller
 from healing import auto_repair
@@ -16,11 +16,26 @@ def network(*, dns=False, internet=True, resolver_ok=False, problems=None):
         "dns_working": dns,
         "problems": problems if problems is not None else ([] if dns else ["DNS resolution failing"]),
         "packet_loss_pct": 0,
-        "active_adapters": [{"name": "Wi-Fi", "virtual": False}],
-        "adapter_states": [], "wifi_radio": "On",
+        "active_adapters": [{"name": "Wi-Fi", "virtual": False,
+                              "physical": True}],
+        "adapter_states": [{"name": "Wi-Fi", "status": "Up",
+                             "physical": True, "dhcp_enabled": True,
+                             "ipv4_addresses": ["192.168.1.10"],
+                             "ipv4_gateways": ["192.168.1.1"]}],
+        "target_adapter": {"name": "Wi-Fi", "status": "Up", "unique": True,
+                           "active": True, "physical": True, "dhcp_enabled": True,
+                           "ipv4_addresses": ["192.168.1.10"],
+                           "ipv4_apipa_addresses": [], "has_usable_ipv4": internet,
+                           "internet_reachable": internet,
+                           "packet_loss_pct": 0 if internet else 100,
+                           "default_gateways": ["192.168.1.1"]},
+        "independent_connection_available": True,
+        "wifi_radio": "On",
         "dns_configuration": {
             "adapter": "Wi-Fi", "servers": ["192.0.2.1"],
             "dhcp": False, "configured_server_reachable": resolver_ok,
+            "dns_managed_by_dhcp": False,
+            "configured_dns_matches_fallback": False,
         },
     }
 
@@ -31,9 +46,16 @@ def approved_network_action(action):
     return approval
 
 
+def switch_network():
+    sample = network()
+    sample["dns_configuration"]["dns_managed_by_dhcp"] = True
+    return sample
+
+
 class DnsRepairTests(unittest.TestCase):
     def test_renew_ip_scopes_command_to_selected_adapter(self):
         sample = network(internet=False)
+        sample["target_adapter"]["has_usable_ipv4"] = False
         with patch.object(network_repair, "choose_adapter", return_value=("Wi-Fi", None)), \
              patch.object(network_repair, "run_command", return_value=(True, "renewed")) as command:
             result = network_repair.step_renew_ip(sample, True)
@@ -98,12 +120,21 @@ class DnsRepairTests(unittest.TestCase):
             "adapter": "Wi-Fi", "servers": ["192.0.2.1"],
             "checks": [{"server": "192.0.2.1", "resolves": False}],
             "configured_server_reachable": False,
+            "dns_managed_by_dhcp": False,
+            "configured_dns_matches_fallback": False,
         }
         with patch.object(network_monitor, "tcp_probe", return_value=(True, 25)), \
              patch.object(network_monitor, "dns_probe", return_value=False), \
              patch.object(network_monitor, "get_active_adapters", return_value=[
                  {"name": "Wi-Fi", "ipv4": "192.168.1.10", "virtual": False}
              ]), \
+             patch.object(network_monitor, "get_network_adapter_details", return_value={
+                 "adapters": [{"name": "Wi-Fi", "status": "Up", "physical": True,
+                               "dhcp_enabled": True,
+                               "ipv4_addresses": ["192.168.1.10"],
+                               "ipv4_gateways": ["192.168.1.1"]}],
+                 "errors": [],
+             }), \
              patch.object(network_monitor, "get_dns_configuration", return_value=dns_config) as read_config:
             diagnostics = network_monitor.check_network()
         read_config.assert_called_once_with("Wi-Fi", test_reachability=True)
@@ -169,6 +200,13 @@ class DnsRepairTests(unittest.TestCase):
         broken, healthy = network(), network(dns=True)
         with patch.object(network_repair, "check_network", side_effect=[broken, healthy]), \
              patch.object(network_repair, "is_admin", return_value=True), \
+             patch.object(network_repair, "get_dns_configuration", side_effect=[
+                 {"adapter": "Wi-Fi", "servers": ["192.0.2.1"],
+                  "dns_managed_by_dhcp": False},
+                 {"adapter": "Wi-Fi", "servers": ["192.168.1.1"],
+                  "dns_managed_by_dhcp": True,
+                  "configured_server_reachable": True},
+             ]), \
              patch.object(network_repair, "run_command", return_value=(True, "ok")), \
              patch.object(network_repair, "wait_for_recovery", return_value=healthy):
             result = network_repair.execute_network_repair_action(
@@ -183,6 +221,10 @@ class DnsRepairTests(unittest.TestCase):
         broken = network()
         with patch.object(network_repair, "check_network", return_value=broken), \
              patch.object(network_repair, "is_admin", return_value=True), \
+             patch.object(network_repair, "get_dns_configuration", return_value={
+                 "adapter": "Wi-Fi", "servers": ["192.0.2.1"],
+                 "dns_managed_by_dhcp": False
+             }), \
              patch.object(network_repair, "run_command", return_value=(False, "denied")):
             result = network_repair.execute_network_repair_action(
                 "restore_dns_server", approval=approved_network_action("restore_dns_server")
@@ -195,13 +237,23 @@ class DnsRepairTests(unittest.TestCase):
         broken = network()
         with patch.object(network_repair, "check_network", side_effect=[broken, broken]), \
              patch.object(network_repair, "is_admin", return_value=True), \
+             patch.object(network_repair, "get_dns_configuration", side_effect=[
+                 {"adapter": "Wi-Fi", "servers": ["192.0.2.1"],
+                  "dns_managed_by_dhcp": False},
+                 {"adapter": "Wi-Fi", "servers": ["192.168.1.1"],
+                  "dns_managed_by_dhcp": True,
+                  "configured_server_reachable": False},
+                 {"adapter": "Wi-Fi", "servers": ["192.0.2.1"],
+                  "dns_managed_by_dhcp": False},
+             ]), \
+             patch.object(network_repair, "set_adapter_ipv4_dns", return_value=(True, "restored")), \
              patch.object(network_repair, "run_command", return_value=(True, "ok")), \
              patch.object(network_repair, "wait_for_recovery", return_value=broken):
             result = network_repair.execute_network_repair_action(
                 "restore_dns_server", approval=approved_network_action("restore_dns_server")
             )
-        self.assertTrue(result["action_succeeded"])
-        self.assertTrue(result["dns_configuration_changed"])
+        self.assertFalse(result["action_succeeded"])
+        self.assertFalse(result["dns_configuration_changed"])
         self.assertFalse(result["network_recovered"])
         self.assertFalse(result["network_after"]["dns_working"])
 
@@ -225,6 +277,9 @@ class DnsRepairTests(unittest.TestCase):
             "packet_loss_pct": 100,
             "problems": ["No internet connectivity"],
         })
+        value["target_adapter"].update(
+            internet_reachable=False, packet_loss_pct=100
+        )
         return value
 
     def _run_restart_dispatch(self, *, subprocess_result=None, subprocess_error=None,
@@ -364,9 +419,9 @@ class DnsRepairTests(unittest.TestCase):
         self.assertEqual(decision["selected_action"], "manual_review")
 
     def test_switch_dns_success_saves_sets_verifies_and_tests_resolution(self):
-        broken = network()
-        previous = {"adapter": "Wi-Fi", "servers": ["192.0.2.1"]}
-        applied = {"adapter": "Wi-Fi", "servers": ["1.1.1.1", "1.0.0.1"]}
+        broken = switch_network()
+        previous = {"adapter": "Wi-Fi", "servers": ["192.0.2.1"], "dns_managed_by_dhcp": False}
+        applied = {"adapter": "Wi-Fi", "servers": ["1.1.1.1", "1.0.0.1"], "dns_managed_by_dhcp": False}
         with patch.object(network_repair, "is_admin", return_value=True), \
              patch.object(network_repair, "get_dns_configuration", side_effect=[previous, applied]) as read_dns, \
              patch.object(network_repair, "set_adapter_ipv4_dns", return_value=(True, "ok")) as set_dns, \
@@ -381,7 +436,8 @@ class DnsRepairTests(unittest.TestCase):
         self.assertEqual(read_dns.call_count, 2)
 
     def test_switch_dns_already_configured_is_not_repeated(self):
-        broken = network()
+        broken = switch_network()
+        broken["dns_configuration"]["configured_dns_matches_fallback"] = True
         with patch.object(network_repair, "get_dns_configuration", return_value={
             "adapter": "Wi-Fi", "servers": ["1.1.1.1", "1.0.0.1"]
         }), patch.object(network_repair, "set_adapter_ipv4_dns") as set_dns:
@@ -390,9 +446,9 @@ class DnsRepairTests(unittest.TestCase):
         set_dns.assert_not_called()
 
     def test_switch_dns_resolution_failure_rolls_back_saved_configuration(self):
-        broken = network()
-        previous = {"adapter": "Wi-Fi", "servers": ["192.0.2.1"]}
-        applied = {"adapter": "Wi-Fi", "servers": ["1.1.1.1", "1.0.0.1"]}
+        broken = switch_network()
+        previous = {"adapter": "Wi-Fi", "servers": ["192.0.2.1"], "dns_managed_by_dhcp": False}
+        applied = {"adapter": "Wi-Fi", "servers": ["1.1.1.1", "1.0.0.1"], "dns_managed_by_dhcp": False}
         with patch.object(network_repair, "get_dns_configuration", side_effect=[previous, applied, previous]), \
              patch.object(network_repair, "set_adapter_ipv4_dns", return_value=(True, "ok")) as set_dns, \
              patch.object(network_repair, "dns_probe", return_value=False):
@@ -404,8 +460,9 @@ class DnsRepairTests(unittest.TestCase):
         self.assertEqual(set_dns.call_args_list[1].args, ("Wi-Fi", ["192.0.2.1"]))
 
     def test_switch_dns_set_failure_still_attempts_rollback(self):
-        broken = network()
-        previous = {"adapter": "Wi-Fi", "servers": ["192.0.2.1"]}
+        broken = switch_network()
+        previous = {"adapter": "Wi-Fi", "servers": ["192.168.1.1"],
+                    "dns_managed_by_dhcp": True}
         with patch.object(network_repair, "get_dns_configuration", side_effect=[previous, previous]), \
              patch.object(network_repair, "set_adapter_ipv4_dns", side_effect=[(False, "access denied"), (True, "restored")]) as set_dns:
             result = network_repair.step_switch_dns_server(broken, True)
@@ -413,6 +470,7 @@ class DnsRepairTests(unittest.TestCase):
         self.assertTrue(result["rollback_attempted"])
         self.assertTrue(result["rollback_verified"])
         self.assertEqual(set_dns.call_count, 2)
+        self.assertEqual(set_dns.call_args_list[1].args, ("Wi-Fi", []))
 
     def test_switch_commands_are_ipv4_only(self):
         with patch.object(network_repair, "run_command", return_value=(True, "ok")) as command:
@@ -433,8 +491,8 @@ class DnsRepairTests(unittest.TestCase):
         self.assertIn("timed out", output)
 
     def test_switch_timeout_rolls_back_and_returns_failure(self):
-        broken = network()
-        previous = {"adapter": "Wi-Fi", "servers": ["192.0.2.1"]}
+        broken = switch_network()
+        previous = {"adapter": "Wi-Fi", "servers": ["192.0.2.1"], "dns_managed_by_dhcp": False}
         with patch.object(network_repair, "get_dns_configuration", side_effect=[previous, previous]), \
              patch.object(network_repair, "run_command", side_effect=[
                  (False, "the command timed out"), (True, "previous DNS restored")
@@ -447,8 +505,8 @@ class DnsRepairTests(unittest.TestCase):
         self.assertEqual(command.call_count, 2)
 
     def test_user_interrupt_during_switch_triggers_rollback(self):
-        broken = network()
-        previous = {"adapter": "Wi-Fi", "servers": ["192.0.2.1"]}
+        broken = switch_network()
+        previous = {"adapter": "Wi-Fi", "servers": ["192.0.2.1"], "dns_managed_by_dhcp": False}
         with patch.object(network_repair, "get_dns_configuration", side_effect=[previous, previous]), \
              patch.object(network_repair, "run_command", side_effect=[KeyboardInterrupt, (True, "restored")]):
             result = network_repair.step_switch_dns_server(broken, True)
@@ -464,7 +522,7 @@ class DnsRepairTests(unittest.TestCase):
         self.assertIn("Access is denied", output)
 
     def test_switch_dns_requires_admin_dns_failure_and_exact_active_adapter(self):
-        broken = network()
+        broken = switch_network()
         self.assertEqual(network_repair.step_switch_dns_server(broken, False)["status"], "skipped")
         healthy = network(dns=True)
         self.assertEqual(network_repair.step_switch_dns_server(healthy, True)["status"], "skipped")
@@ -473,13 +531,15 @@ class DnsRepairTests(unittest.TestCase):
         self.assertEqual(network_repair.step_switch_dns_server(wrong_adapter, True)["status"], "skipped")
 
     def test_switch_dns_action_is_selected_only_for_unreachable_dns_and_ai_can_propose_it(self):
-        broken = network()
+        broken = switch_network()
         investigation = [{"tool": "analyze_network", "result": {"status": "completed", "result": broken}}]
         response = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=(
             '{"selected_action":"switch_dns_server","root_cause":"Resolver unreachable",'
             '"reason":"Use the configured alternative resolver."}'
         )) )])
-        with patch.object(controller.client.chat.completions, "create", return_value=response):
+        fake_client = Mock()
+        fake_client.chat.completions.create.return_value = response
+        with patch.object(controller, "client", fake_client):
             proposal = controller.ask_ai_for_network_repair(broken, [])
         self.assertEqual(proposal["selected_action"], "switch_dns_server")
         with patch.object(controller, "NETWORK_ALLOW_DNS_SWITCH", True):
@@ -487,8 +547,9 @@ class DnsRepairTests(unittest.TestCase):
                 proposal, {"issues": ["Network Issue"]}, investigation
             )
         self.assertEqual(validated["selected_action"], "switch_dns_server")
-        fallback_already_set = network()
+        fallback_already_set = switch_network()
         fallback_already_set["dns_configuration"]["servers"] = ["1.1.1.1", "1.0.0.1"]
+        fallback_already_set["dns_configuration"]["configured_dns_matches_fallback"] = True
         already_investigation = [{"tool": "analyze_network", "result": {"status": "completed", "result": fallback_already_set}}]
         with patch.object(controller, "NETWORK_ALLOW_DNS_SWITCH", True):
             rejected = controller.validate_decision(
@@ -497,6 +558,7 @@ class DnsRepairTests(unittest.TestCase):
             )
         self.assertEqual(rejected["selected_action"], "manual_review")
 
+    @patch("healing.safety_gate._is_admin", new=lambda: True)  # test runs without admin
     def test_switch_dns_repair_dispatch_routes_to_network_executor(self):
         from healing.repair_approval import build_approval_request
         approval = {**build_approval_request("switch_dns_server"), "approved": True}

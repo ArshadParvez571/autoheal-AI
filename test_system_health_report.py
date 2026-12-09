@@ -17,6 +17,7 @@ class SystemHealthReportTests(unittest.TestCase):
             "get_os_info": {"os_name": "Windows", "errors": []},
             "get_windows_services_status": {"services": [], "summary": {"unhealthy": 0}, "errors": []},
             "get_service_recovery_configuration": {"services": {}, "errors": []},
+            "get_windows_service_inventory": {"read_only": True, "services": [], "summary": {}, "errors": []},
             "get_windows_event_logs": {"events": [], "summary": {}, "errors": []},
             "get_restart_status": {"restart_required": False, "reasons": [], "errors": []},
             "get_windows_update_status": {"pending_updates": None, "recent_activity": [], "errors": []},
@@ -25,7 +26,9 @@ class SystemHealthReportTests(unittest.TestCase):
             "get_restore_health": {"shadow_storage": [], "shadow_copies": [], "restore_points": [], "errors": []},
             "get_hardware_info": {"cpu_name": "Test CPU", "errors": []},
             "get_device_health": {"devices": [], "summary": {"error_count": 0}, "errors": []},
+            "get_device_inventory": {"read_only": True, "devices": [], "summary": {"device_count": 0}, "errors": []},
             "get_tpm_bitlocker_health": {"tpm": None, "volumes": [], "errors": []},
+            "get_component_store_health": {"status": "unavailable", "checked": False, "errors": []},
         }
         self.patches = {}
         for name, result in self.monitor_mocks.items():
@@ -43,6 +46,7 @@ class SystemHealthReportTests(unittest.TestCase):
             "restart", "windows_update", "disk_health", "hardware", "device_health",
             "security_health", "activation",
             "service_recovery",
+            "service_inventory",
             "restore_health",
         }
         self.assertTrue(expected_sections.issubset(result))
@@ -111,7 +115,7 @@ class SystemHealthReportTests(unittest.TestCase):
         self.assertIn("wall_seconds", result["timings"])
         self.assertIn("windows_update", result["timings"]["groups"])
         self.assertIn("security", result["timings"]["groups"])
-        self.assertEqual(len(completed), 10)
+        self.assertEqual(len(completed), 13)  # includes the service and device inventories and DISM /CheckHealth
         self.assertTrue(all(state == "completed" for _, state, _ in completed))
 
 

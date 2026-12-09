@@ -3,6 +3,7 @@ import os
 import time
 import tempfile
 import stat
+import statistics
 import shutil
 import psutil
 import ctypes
@@ -12,6 +13,9 @@ from healing.network_repair import (
 )
 from healing import os_service_healing
 from healing import os_device_healing
+from healing import safety_gate
+from healing.os_extended_repairs import EXTENDED_OS_ACTIONS, run_extended_repair
+from healing.repair_registry import REPAIR_CAPABILITIES, actions_for_domains
 from healing.repair_approval import (
     approval_matches,
     awaiting_approval_result,
@@ -719,16 +723,21 @@ def execute_auto_repair(
             "reason": "Composite network repair is disabled; approve one specific network action at a time.",
         }
 
-    if action in {
-        "close_approved_brave", "close_approved_app", "restart_approved_app",
-        "reduce_process_priority", "temp_cleanup", "enable_wifi_radio",
-        "enable_network_adapter", "reconnect_wifi", "flush_dns",
-        "restore_dns_server", "switch_dns_server", "renew_ip",
-        "restart_network_adapter", "start_windows_service", "rescan_windows_device",
-    } and not approval_matches(approval, action, target_pid, target_process, target_device):
+    # Every registered repair (healing/repair_registry.py) needs exact approval.
+    if action in REPAIR_CAPABILITIES and not approval_matches(
+            approval, action, target_pid, target_process, target_device):
         return awaiting_approval_result(
             action, target_pid, target_process, target_device, approval=approval
         )
+
+    # Approved: the Python safety gate still checks registry, config switches,
+    # exact target, protected processes, administrator and remote session.
+    gate = safety_gate.execution_preflight(
+        action, target_pid=target_pid, target_process=target_process,
+        target_device=target_device,
+    )
+    if gate is not None and not gate["passed"]:
+        return safety_gate.blocked_result(gate, action)
 
     if action == "start_windows_service":
         if not target_process:
@@ -745,6 +754,89 @@ def execute_auto_repair(
         return os_device_healing.rescan_approved_device(
             target_device, approval=approval
         )
+
+    # Extended Windows OS repairs (healing/os_extended_repairs.py): each healer
+    # re-checks approval, config, admin, cooldown and a live precheck itself.
+    if action in EXTENDED_OS_ACTIONS and action in REPAIR_CAPABILITIES:
+        return run_extended_repair(
+            action, target_process=target_process,
+            target_device=target_device, approval=approval
+        )
+
+    # Efficiency Mode (EcoQoS): exact PID and name; the healer re-checks both.
+    if action in {"enable_efficiency_mode", "disable_efficiency_mode"}:
+        if target_pid is None or not target_process:
+            return {"status": "blocked", "action": action,
+                    "reason": "Efficiency Mode target is missing."}
+        from healing import cpu_workload_healing
+        if action == "enable_efficiency_mode":
+            cpu_now = system_data.get("cpu", system_data.get("cpu_usage", 0))
+            if not isinstance(cpu_now, (int, float)) or cpu_now <= CPU_HEAL_THRESHOLD:
+                return {"status": "skipped", "action": action,
+                        "reason": f"CPU usage has not exceeded {CPU_HEAL_THRESHOLD}%."}
+            return cpu_workload_healing.enable_efficiency_mode(target_pid, target_process)
+        return cpu_workload_healing.disable_efficiency_mode(target_pid, target_process)
+
+    # Leak / runaway app recovery: exact PID and name; the healer re-reads the
+    # sampled evidence, closes normally (never forced) and reopens the app.
+    if action in {"restart_leaking_app", "restart_runaway_app"}:
+        if target_pid is None or not target_process:
+            return {"status": "blocked", "action": action,
+                    "reason": "App recovery target is missing."}
+        from healing import app_recovery
+        healer = (app_recovery.restart_leaking_app if action == "restart_leaking_app"
+                  else app_recovery.restart_runaway_app)
+        return healer(target_pid, target_process)
+
+    # High-CPU service restart: exact service name; the healer re-measures first.
+    if action == "restart_high_cpu_service":
+        if not target_process:
+            return {"status": "blocked", "action": action,
+                    "reason": "Service restart target is missing."}
+        from healing import service_cpu_healing
+        return service_cpu_healing.restart_high_cpu_service(target_process)
+
+    # App cache cleanup (disk) and browser memory settings: bound to one known app/browser.
+    if action == "clean_app_cache":
+        from healing import app_cache_cleanup
+        return app_cache_cleanup.clean_app_cache(target_device)
+    if action in {"apply_browser_memory_settings", "undo_browser_memory_settings"}:
+        from healing import browser_memory
+        healer = (browser_memory.apply_browser_memory_settings
+                  if action == "apply_browser_memory_settings"
+                  else browser_memory.undo_browser_memory_settings)
+        return healer(target_device)
+
+    # Background apps / scheduled tasks: bound to one exact package or task;
+    # each healer re-lists it and re-checks protection before changing anything.
+    if action in {"disable_background_app", "allow_background_app"}:
+        from healing import background_apps
+        healer = (background_apps.disable_background_app if action == "disable_background_app"
+                  else background_apps.allow_background_app)
+        return healer(target_device)
+    if action in {"disable_scheduled_task", "enable_scheduled_task"}:
+        from healing import scheduled_tasks
+        healer = (scheduled_tasks.disable_scheduled_task if action == "disable_scheduled_task"
+                  else scheduled_tasks.enable_scheduled_task)
+        return healer(target_device)
+
+    # Startup apps: bound to one exact entry ID; the healer re-reads the entry.
+    if action in {"disable_startup_app", "enable_startup_app"}:
+        from healing import startup_apps
+        healer = (startup_apps.disable_startup_app if action == "disable_startup_app"
+                  else startup_apps.enable_startup_app)
+        return healer(target_device)
+
+    # Not Responding apps: exact PID and name; the healer re-checks the hung state.
+    if action in {"close_not_responding_app", "end_not_responding_app"}:
+        if target_pid is None or not target_process:
+            return {"status": "blocked", "action": action,
+                    "reason": "Not Responding app target is missing."}
+        from healing import not_responding_healing
+        healer = (not_responding_healing.close_not_responding_app
+                  if action == "close_not_responding_app"
+                  else not_responding_healing.end_not_responding_app)
+        return healer(target_pid, target_process)
 
     # RAM healing
     if action == "close_approved_brave":
@@ -806,16 +898,12 @@ def execute_auto_repair(
         )
 
     # Execute exactly one AI-selected network action from the fixed allowlist.
-    if action in {
-        "enable_wifi_radio",
-        "enable_network_adapter",
-        "reconnect_wifi",
-        "flush_dns",
-        "restore_dns_server",
-        "switch_dns_server",
-        "renew_ip",
-        "restart_network_adapter",
-    }:
+    if action in actions_for_domains("network"):
+        if action == "reconnect_wifi":
+            # The approval is bound to this exact Wi-Fi network.
+            return execute_network_repair_action(
+                action, approval=approval, target_network=target_device
+            )
         return execute_network_repair_action(action, approval=approval)
 
     # CPU healing
@@ -860,9 +948,24 @@ def execute_auto_repair(
         "status": "blocked",
         "reason": "Unsupported repair action."
     }
+# RAM after a repair is read several times and the median is used, so one
+# momentary reading cannot make a repair look fixed or failed.
+RAM_VERIFY_SAMPLES = 3
+RAM_VERIFY_INTERVAL_SECONDS = 0.5
+
+
+def _settled_ram_percent():
+    readings = []
+    for index in range(RAM_VERIFY_SAMPLES):
+        if index:
+            time.sleep(RAM_VERIFY_INTERVAL_SECONDS)
+        readings.append(psutil.virtual_memory().percent)
+    return statistics.median(readings), readings
+
+
 def verify_auto_repair(before_ram):
 
-    after_ram = psutil.virtual_memory().percent
+    after_ram, samples = _settled_ram_percent()
     improvement = before_ram - after_ram
 
     if improvement >= 2:
@@ -870,6 +973,7 @@ def verify_auto_repair(before_ram):
             "status": "verified",
             "ram_before": before_ram,
             "ram_after": after_ram,
+            "ram_after_samples": samples,
             "improvement": round(improvement, 2),
             "message": "RAM usage decreased successfully."
         }
@@ -878,6 +982,7 @@ def verify_auto_repair(before_ram):
         "status": "not_verified",
         "ram_before": before_ram,
         "ram_after": after_ram,
+        "ram_after_samples": samples,
         "improvement": round(improvement, 2),
         "message": "Repair did not produce a measurable RAM improvement."
     }

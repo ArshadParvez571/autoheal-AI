@@ -1,0 +1,191 @@
+# AutoHeal AI — Live Testing Checklist
+
+Work top to bottom. The tests go from **read-only** to **riskier**, so stop
+at the first failure and report it before going further.
+
+**Ground rules**
+- Sit at the PC yourself. Do not test over Remote Desktop or SSH.
+- Approve only the exact repair and target you expect. If the PID, service or
+  network shown in the approval is not what you set up, click **Reject**.
+- Fill in the result columns as you go: Pass / Fail plus a short note.
+- Keep each test's "Undo" command ready before you start it.
+
+---
+
+## 0. Preparation (once)
+
+| # | Step | Command / action | Done |
+|---|------|------------------|------|
+| 0.1 | Run the automated tests first. Expect **only** the 9 known `restore_dns_server` failures (DNS restore is switched off in `config.py`). | see below | ☐ |
+| 0.2 | Make a backup copy of the project folder (do not use git reset/stash). | File Explorer → copy `infra proj` to `infra proj BACKUP` | ☐ |
+| 0.3 | Create a Windows restore point. | Start → "Create a restore point" → Create | ☐ |
+| 0.4 | Save the current network settings so you can restore them by hand. | see below | ☐ |
+| 0.5 | Open **two** PowerShell windows: one normal, one **Run as administrator**. | Start → PowerShell → right-click → Run as administrator | ☐ |
+| 0.6 | Have a second internet path ready for the advanced network tests (phone hotspot or Ethernet). | — | ☐ |
+
+```powershell
+cd "C:\Users\LENOVO\Desktop\infra proj"
+```
+```powershell
+python -m pytest -q -p no:cacheprovider
+```
+```powershell
+ipconfig /all > "$env:USERPROFILE\Desktop\network_before.txt"; Get-DnsClientServerAddress -AddressFamily IPv4 | Format-Table -AutoSize | Out-File -Append "$env:USERPROFILE\Desktop\network_before.txt"
+```
+
+---
+
+## 1. Read-only checks (no repair can run)
+
+| # | Test | How | Expected | Result |
+|---|------|-----|----------|--------|
+| 1.1 | Console cycle, **normal** PowerShell | `python monitoring/system_monitoring.py` | Runs to the end. `REPAIR SUMMARY` shows `Outcome:` for each row. No repair is executed (console only proposes). Admin-only repairs show `Safety gate: This repair requires running AutoHeal as administrator.` | |
+| 1.2 | History file has new fields | Open `logs/system_history.json`, last entry | Each `repair_results` row has `outcome_analysis` and `safety_gate`. | |
+| 1.3 | Dashboard starts | `streamlit run dashboard/app.py` | "AutoHeal AI \| Control Center" loads, no red error boxes. | |
+| 1.4 | Subsystem analysis | Click **Analyze CPU**, **Analyze RAM**, **Analyze Network** | Each shows evidence and a diagnosis. With no real problem, the result is "no issue" or `manual_review`. | |
+| 1.5 | OS scan | Click **Scan OS health** | Findings are listed. Nothing is repaired. | |
+| 1.6 | AI investigation of an OS finding | On any finding click **Ask AI to Investigate** | The result shows a decision source label. If the AI asked for extra evidence, it appears in the investigations. No repair runs. | |
+
+---
+
+## 2. AI unavailable → offline fallback (no repair)
+
+This uses a **deliberately wrong key for one PowerShell window only**.
+`.env` is not touched.
+
+| # | Test | How | Expected | Result |
+|---|------|-----|----------|--------|
+| 2.1 | Console offline | In a normal window run the two commands below | The console says the cloud AI failed and uses the offline policy. Nothing is labelled as an AI decision. | |
+| 2.2 | Undo | `Remove-Item Env:OPENROUTER_API_KEY` (or just close that window) | — | |
+
+```powershell
+$env:OPENROUTER_API_KEY = "invalid-test-key"
+```
+```powershell
+python monitoring/system_monitoring.py
+```
+
+---
+
+## 3. CPU — `reduce_process_priority` (low risk, no admin)
+
+| # | Step | How | Expected | Result |
+|---|------|-----|----------|--------|
+| 3.1 | Create harmless CPU load and note its PIDs | Normal window, commands below | Task Manager shows several `python.exe` processes using CPU. | |
+| 3.2 | Wait until CPU is above `CPU_THRESHOLD` (15 %). | Dashboard → **Refresh measurements** | CPU tile shows High CPU. | |
+| 3.3 | Propose | **Propose CPU repair** | The proposal is `reduce_process_priority` with an exact PID and name, labelled as an AI recommendation. | |
+| 3.4 | **Check the PID** | Compare it with `$load.Id` | It must be one of your test PIDs. **If it is Streamlit's own python.exe or anything else → Reject.** | |
+| 3.5 | Approve | Approve the proposal | The status shows completed; Task Manager → Details shows that PID's priority lowered; outcome is resolved, partially resolved or not resolved (from measurement). | |
+| 3.6 | Negative: reject | Propose again → **Reject** | Nothing changes; history shows rejected. | |
+| 3.7 | Undo | Stop the load (command below) | Load processes gone. | |
+
+```powershell
+$load = 1..4 | ForEach-Object { Start-Process python -ArgumentList '-c','while True: pass' -PassThru -WindowStyle Minimized }; $load.Id
+```
+```powershell
+$load | Stop-Process
+```
+
+---
+
+## 4. Windows service — `start_windows_service` (admin)
+
+Uses **Windows Audio** (`Audiosrv`): sound stops briefly, nothing else is affected.
+
+| # | Step | How | Expected | Result |
+|---|------|-----|----------|--------|
+| 4.1 | Negative, **normal** dashboard first | Stop the service (admin window, command below). Run the dashboard from a **normal** window → **Scan OS health** | A finding for Audiosrv. Approving is blocked with "requires administrator"; the service stays stopped. | |
+| 4.2 | Restart dashboard as admin | Close it (Ctrl+C) and run `streamlit run dashboard/app.py` from the **admin** window | — | |
+| 4.3 | Propose & approve | **Scan OS health** → Audiosrv finding → **Approve & Repair** (rule-based) *or* **Ask AI to Investigate** → approve the AI recommendation | The approval names exactly `Audiosrv`. Afterwards the service is Running and verification passes. | |
+| 4.4 | Cooldown | Stop it again and try to repair within 15 minutes | No new start is proposed or run (15-minute cooldown). | |
+| 4.5 | Undo | `Start-Service Audiosrv` (admin window) | Sound works. | |
+
+```powershell
+Stop-Service Audiosrv -Force
+```
+```powershell
+Get-Service Audiosrv
+```
+
+---
+
+## 5. Network — run the dashboard as administrator, at the PC
+
+Do these in order. After each one, confirm the internet works before moving on.
+If anything goes wrong, use the **Undo** column, or Settings → Network & internet.
+
+| # | Repair | How to cause the problem | Expected AutoHeal behaviour | Undo if needed | Result |
+|---|--------|--------------------------|-----------------------------|----------------|--------|
+| 5.1 | `enable_wifi_radio` (no admin) | Settings → Wi-Fi → **Off** | **Analyze Network** → `enable_wifi_radio` proposed → approve → Wi-Fi on, `check_network()` reports recovered | Turn Wi-Fi on in Settings | |
+| 5.2 | `reconnect_wifi` | Wi-Fi on, click **Disconnect** on your network | Proposal names **your exact saved network** → approve → connected | Click Connect | |
+| 5.3 | `enable_network_adapter` | `Disable-NetAdapter -Name "Wi-Fi" -Confirm:$false` (admin) | `enable_network_adapter` proposed → approve → adapter enabled | `Enable-NetAdapter -Name "Wi-Fi"` | |
+| 5.4 | `flush_dns` | Only if AutoHeal itself detects a DNS failure; do not force it | If proposed: approve → DNS cache flushed and verified. Otherwise mark N/A | — | |
+| 5.5 | `restore_dns_server` | First set `NETWORK_ALLOW_DNS_RESTORE = True` in `config.py`. Then set a manual DNS of `192.0.2.1` (a test address that never answers): Settings → Wi-Fi → Hardware properties → DNS server assignment → Edit → Manual | `restore_dns_server` proposed (not `switch_dns_server`) → approve → DNS back to automatic (DHCP); names resolve | Set DNS back to **Automatic (DHCP)** in the same screen | |
+| 5.6 | Gate negative test | Repeat 5.3 with the dashboard started from a **normal** window | Blocked: "requires administrator"; adapter stays disabled | `Enable-NetAdapter -Name "Wi-Fi"` (admin) | |
+
+**Advanced (optional):** only do these with a second connection active (0.6).
+
+| # | Repair | Expected | Result |
+|---|--------|----------|--------|
+| 5.7 | `renew_ip` | Proposed only when DHCP is on and there is no usable IPv4 lease. Hard to cause safely; mark N/A if it doesn't occur. | |
+| 5.8 | `restart_network_adapter` | Proposed only as a last resort, and only when `independent_connection_available` is true. Without the second connection it must **not** be proposed. | |
+
+---
+
+## 6. Extended Windows OS repairs — run the dashboard as administrator
+
+**Do not create fake corruption.** Only 6.1–6.3 can be caused safely on purpose.
+For everything else, check what **Scan OS health** shows on your PC as it is.
+If a repair is not proposed, mark it **N/A**. That is the expected result on a
+healthy PC: no evidence means no proposal.
+
+**Safe to cause on purpose**
+
+| # | Repair | How to cause the problem | Expected AutoHeal behaviour | Undo if needed | Result |
+|---|--------|--------------------------|-----------------------------|----------------|--------|
+| 6.1 | `restore_service_startup_type` | Admin window: `Set-Service W32Time -StartupType Disabled` | **Scan OS health** → "W32Time is disabled" → proposal **Restore W32Time Startup Type** (no *start* proposal) → approve → `(Get-Service W32Time).StartType` shows **Manual**. The service is **not** started. | `Set-Service W32Time -StartupType Manual` | |
+| 6.2 | `enable_windows_device` | Admin window: list devices with `Get-PnpDevice -Class AudioEndpoint`, pick a microphone or speaker you don't need, then `Disable-PnpDevice -InstanceId '<id>' -Confirm:$false` | Device finding with code 22 → proposal **Enable Device** naming **that exact instance ID** → approve → device status OK, verified | `Enable-PnpDevice -InstanceId '<id>' -Confirm:$false` | |
+| 6.3 | `create_restore_point` (negative) | Nothing: you made a restore point in step 0.3 | **No** restore-point proposal (a point newer than 7 days exists). If one *is* proposed, mark Fail. | — | |
+| 6.4 | Gate negative test | Repeat 6.1 with the dashboard started from a **normal** window | Blocked: "requires administrator"; W32Time stays Disabled | `Set-Service W32Time -StartupType Manual` (admin) | |
+| 6.5 | Exact-target negative test | During 6.2, check the instance ID in the approval | If it is any device other than the one you disabled → **Reject**, mark Fail | — | |
+
+**Only if AutoHeal detects the problem itself (otherwise N/A)**
+
+Before approving any of these, read the side effects shown in the proposal.
+Approve only if you accept them.
+
+| # | Repair | Proposed only when | What to check if you approve | Result |
+|---|--------|--------------------|------------------------------|--------|
+| 6.6 | `reset_windows_update_components` | The same update failed at least twice with an error code | A folder `C:\Windows\SoftwareDistribution.autoheal-<date>.bak` exists (renamed, not deleted). Result is **partially resolved**. Then retry the update in Settings → Windows Update. | |
+| 6.7 | `repair_component_store` (DISM) | Update error 0x800F081F / 0x800F0831 / 0x80073712 / 0x800F0984 | Takes 10–60 min. If the scan finds nothing, it reports **already healthy** and does not repair. | |
+| 6.8 | `repair_system_files` (SFC) | Same evidence as 6.7 | Run 6.7 first. Result: completed, **pending restart**, or failed with "run DISM first". AutoHeal never restarts. | |
+| 6.9 | `reinstall_device_driver` | A mouse/keyboard/audio/printer/ports device shows code 18 or 28 | The approval names the exact device. Afterwards the device re-appears with status OK. AutoHeal downloads no drivers. | |
+| 6.10 | `repair_disk_volume` | Ntfs event 55/98 on a **non-C:** NTFS drive | **Back up that drive first.** Close programs using it. Never offered for C:. | |
+| 6.11 | `reset_winsock` | Local loopback test fails with Winsock error 10104/10105/10106 | Result is **pending restart**. Restart yourself. VPN/antivirus may need reinstalling. | |
+| 6.12 | `repair_wmi_repository` | Monitor errors mention WMI (e.g. 0x80041010) | If `winmgmt /verifyrepository` says consistent → **already healthy**, nothing changes. | |
+
+---
+
+## 7. Things that must NOT happen (check during all tests)
+
+| # | Check | Result |
+|---|-------|--------|
+| 7.1 | No repair ran without you clicking an approve button. | |
+| 7.2 | No approval showed a different PID, service, device or Wi-Fi network than the one you set up. | |
+| 7.3 | No protected process (`svchost.exe`, `explorer.exe`, `csrss.exe`, …) was ever proposed as a target. | |
+| 7.4 | "Completed" never appears as resolved unless a measurement confirmed it. | |
+| 7.5 | When the AI failed, nothing was labelled an AI decision. | |
+| 7.6 | No Windows setting changed that you did not cause or approve. | |
+| 7.7 | No PC restart, disk format, driver download or System Protection change happened on its own. | |
+
+---
+
+## 8. After testing
+
+| # | Step | Done |
+|---|------|------|
+| 8.1 | Set `NETWORK_ALLOW_DNS_RESTORE = True` in `config.py` (if not already done in 5.5). | ☐ |
+| 8.2 | Confirm DNS is Automatic, Wi-Fi adapter enabled, `Audiosrv` running, `W32Time` startup type Manual, the audio device from 6.2 enabled, no test `python.exe` load left. | ☐ |
+| 8.3 | Compare with `network_before.txt` on the Desktop. | ☐ |
+| 8.4 | Re-run the automated tests (0.1). With DNS restore on, expect **0 failures**. | ☐ |
+| 8.5 | Send the filled-in result columns and any failing output for review before committing. | ☐ |

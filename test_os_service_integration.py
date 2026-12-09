@@ -10,11 +10,14 @@ from healing.repair_approval import build_approval_request
 
 
 def health_with_service(name="wuauserv", status="Stopped", start_type="manual"):
+    # Mirrors monitoring/os_services.py: a stopped Manual service is healthy/idle.
+    should_run = status == "Running" or start_type in {"automatic", "delayed automatic", "boot", "system"}
     return {
         "overall_status": "WARNING",
         "services": {"services": [{
             "name": name, "display_name": name, "status": status,
-            "healthy": False if status == "Stopped" else True,
+            "healthy": not (status == "Stopped" and should_run),
+            "state_expectation": "should_run" if should_run else "may_be_stopped_when_idle",
             "recognized": True, "start_type": start_type,
         }]},
     }
@@ -66,7 +69,7 @@ class WindowsServiceIntegrationTests(unittest.TestCase):
         self.assertFalse(any(item["selected_action"] == "start_windows_service" for item in decisions))
 
     def test_stopped_eligible_service_proposes_approval_gated_start(self):
-        decisions = self.decisions_for({"status": "Stopped", "start_type": "manual"})
+        decisions = self.decisions_for({"status": "Stopped", "start_type": "automatic"})
         proposal = next(item for item in decisions if item["selected_action"] == "start_windows_service")
         self.assertEqual(proposal["target_process"], "wuauserv")
         self.assertTrue(proposal["requires_approval"])
@@ -88,6 +91,7 @@ class WindowsServiceIntegrationTests(unittest.TestCase):
         self.assertEqual(result["status"], "awaiting_approval")
         start.assert_not_called()
 
+    @patch("healing.safety_gate._is_admin", new=lambda: True)  # test runs without admin
     def test_exact_approval_dispatches_to_existing_healer(self):
         with patch.object(
             auto_repair.os_service_healing,
@@ -121,6 +125,7 @@ class WindowsServiceIntegrationTests(unittest.TestCase):
         self.assertEqual(result["status"], "blocked")
         self.assertEqual(service.start_calls, 0)
 
+    @patch("healing.safety_gate._is_admin", new=lambda: True)  # test runs without admin
     def test_start_failure_returns_safe_failure_result(self):
         service = FakeService(error=PermissionError("access denied"))
         with patch.object(os_service_healing.subprocess, "run", return_value=Mock(

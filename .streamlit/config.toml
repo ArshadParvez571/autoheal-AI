@@ -1,0 +1,4 @@
+# The dashboard can approve real repairs and has no login, so only this PC may open it.
+# Do not change this to 0.0.0.0 unless you add authentication first.
+[server]
+address = "127.0.0.1"

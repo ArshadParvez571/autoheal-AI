@@ -57,7 +57,7 @@ class DeviceHealingTests(unittest.TestCase):
         self.assertEqual(proposal["target_device"], INSTANCE)
         self.assertTrue(proposal["requires_approval"])
 
-    def test_device_cooldown_suppresses_duplicate_agent_proposals(self):
+    def test_device_cooldown_starts_at_attempt_not_at_proposal(self):
         summary = agent_controller.summarize_system_health_report({
             "device_health": {
                 "devices": [device()],
@@ -74,8 +74,14 @@ class DeviceHealingTests(unittest.TestCase):
             second = agent_controller.decide_healing_actions(
                 {"system_health_report": summary}, []
             )
+            # Only a real rescan attempt (recorded by the healer) starts the cooldown.
+            os_recovery_cooldown.record(os_device_healing.ACTION, INSTANCE)
+            third = agent_controller.decide_healing_actions(
+                {"system_health_report": summary}, []
+            )
         self.assertTrue(any(item["selected_action"] == "rescan_windows_device" for item in first))
-        self.assertFalse(any(item["selected_action"] == "rescan_windows_device" for item in second))
+        self.assertTrue(any(item["selected_action"] == "rescan_windows_device" for item in second))
+        self.assertFalse(any(item["selected_action"] == "rescan_windows_device" for item in third))
 
     def test_approval_denied_does_not_query_or_rescan_device(self):
         with patch.object(auto_repair.os_device_healing, "rescan_approved_device") as recover:
@@ -86,6 +92,7 @@ class DeviceHealingTests(unittest.TestCase):
         self.assertEqual(result["approval_request"]["target_device"], INSTANCE)
         recover.assert_not_called()
 
+    @patch("healing.safety_gate._is_admin", new=lambda: True)  # test runs without admin
     def test_exact_approval_dispatches_existing_device_healer(self):
         request = approval()
         with patch.object(

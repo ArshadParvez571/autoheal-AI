@@ -19,8 +19,22 @@ def _identity(item):
     return hashlib.sha256(material.encode("utf-8", errors="replace")).hexdigest()[:16]
 
 
+def _is_targeted_proposal(proposal):
+    """Extended OS proposals name the exact finding (category + identity) they were built for."""
+    return isinstance(proposal, dict) and bool(proposal.get("finding_category"))
+
+
 def _proposal_for(finding, proposals):
+    from healing.os_extended_repairs import proposal_matches_finding
     for proposal in proposals:
+        if not isinstance(proposal, dict):
+            continue
+        if _is_targeted_proposal(proposal):
+            # Exact match only: these repairs often have no process or device
+            # target, so the generic target rules below cannot match them.
+            if proposal_matches_finding(proposal, finding):
+                return proposal
+            continue
         if finding.get("instance_id") and proposal.get("target_device") == finding.get("instance_id"):
             return proposal
         if finding.get("target") and proposal.get("target_process") == finding.get("target"):
@@ -59,6 +73,10 @@ def _finding_bucket(finding, classification, proposal):
     severity = str(finding.get("severity") or "").casefold()
     if "monitoring limitation" in category or classification == "unknown":
         return "monitoring_limitation"
+    if _is_targeted_proposal(proposal):
+        # Its eligibility policy accepted this exact finding as repairable now,
+        # even when the finding is labelled informational or historical.
+        return "repairable_active"
     if "event log" in category and severity == "information":
         return "informational"
     if "tpm & bitlocker" in category:
@@ -287,6 +305,8 @@ def build_unified_issues(report, *, scan_findings=None, proposals=None, history=
             issue["final_outcome"] = "Monitoring did not return enough evidence to determine current health."
         if proposal:
             issue["final_outcome"] = "An exact repair is proposed and awaits explicit approval."
+        if _is_targeted_proposal(proposal):
+            issue["repairability"] = "repairable"
         unique.append(issue)
 
     # Link saved outcomes by exact proposal id first, then strict action + issue

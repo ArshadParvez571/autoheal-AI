@@ -29,7 +29,7 @@ def _fixture():
         "parameters": {}, "reason": "The service policy requires it to run.",
         "confidence": "high", "manual_review": {"required": False, "recommendation": ""},
         "target_process": "BITS", "target_device": None, "target_pid": None,
-        "issue": "Windows service",
+        "issue": "Windows service", "candidate_id": "proposal-bits",
     }
     scan = {"issues": [finding], "proposals": [proposal], "report": {
         "services": {"services": [{"name": "BITS", "status": "Stopped", "start_type": "Automatic"}]}}}
@@ -48,6 +48,7 @@ def _fixture():
     return finding, proposal, decision, scan, investigation, pending, binding_id
 
 
+@patch("healing.safety_gate._is_admin", new=lambda: True)  # test runs without admin
 class DashboardOSAIExecutionTests(unittest.TestCase):
     def test_expired_approval_is_rejected_without_scanning_or_dispatch(self):
         finding, proposal, decision, scan, investigation, pending, binding_id = _fixture()
@@ -267,7 +268,7 @@ class DashboardOSAIExecutionTests(unittest.TestCase):
             "reason": "Current network evidence supports the existing DNS action.",
             "confidence": "high", "manual_review": {"required": False, "recommendation": ""},
             "target_pid": None, "target_process": None, "target_device": None,
-            "issue": "Network",
+            "issue": "Network", "candidate_id": "proposal-dns",
         }
         investigation = [{"tool": "analyze_network", "result": {
             "status": "completed", "tool": "analyze_network", "result": network}}]

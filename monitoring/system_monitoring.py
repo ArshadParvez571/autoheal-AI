@@ -19,6 +19,8 @@ from healing.auto_repair import repair_issues
 from healing.network_reporting import print_network_healing_report
 from logs.system_logs import save_system_log
 from agent.agent_controller import run_agent
+from healing import safety_gate
+from healing.outcome_analysis import analyze_outcome
 def collect_system_metrics():
     return {
         "cpu": psutil.cpu_percent(interval=1),
@@ -241,7 +243,15 @@ def monitor_system():
                 "reason": repair_result.get(
                     "message",
                     repair_result.get("reason", "No details available.")
-                )
+                ),
+                # Measured outcome (command success alone is never recovery)
+                "outcome_analysis": analyze_outcome(
+                    decision.get("selected_action"), repair_result
+                ),
+                # Python pre-flight checklist for the decision (can only block)
+                "safety_gate": safety_gate.evaluate(
+                    decision, domain="console", validated=True
+                ),
             })
 
         if not repair_results:
@@ -254,6 +264,9 @@ def monitor_system():
             print("Issue:", result["issue"])
             print("Status:", result["status"])
             print("Action:", result["action"])
+            print("Outcome:", result["outcome_analysis"]["outcome"])
+            if not result["safety_gate"]["passed"] and result["safety_gate"]["repair"]:
+                print("Safety gate:", "; ".join(result["safety_gate"]["blocked_reasons"]))
             print("Reason:", result["reason"])
 
         print("==========================")

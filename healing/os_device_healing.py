@@ -5,26 +5,16 @@ import logging
 import platform
 import subprocess
 
+from healing import device_policy, os_recovery_cooldown
 from healing.repair_approval import approval_matches, approval_status, build_approval_request
 
 
-ACTION = "rescan_windows_device"
-RECOVERABLE_CONFIG_MANAGER_CODES = frozenset({10, 43})
-SAFE_DEVICE_CLASSES = frozenset({
-    "audio", "audioendpoint", "hidclass", "keyboard", "mouse",
-    "printer", "ports",
-})
-PROTECTED_DEVICE_CLASSES = frozenset({
-    "computer", "display", "diskdrive", "firmware", "hdc",
-    "scsiadapter", "storage", "volume", "system", "net",
-    "securitydevices", "biometric", "smartcardreader", "usb", "camera", "image",
-})
-PROTECTED_NAME_TERMS = (
-    "display", "graphics", "video", "nvme", "storage", "disk",
-    "raid", "controller", "network", "ethernet", "wireless", "wifi",
-    "security", "antivirus", "trusted platform", "tpm", "smart card",
-    "fingerprint", "biometric", "credential", "secure boot",
-)
+ACTION = device_policy.RESCAN
+# The device lists live in healing/device_policy.py (one central, fail-closed policy).
+RECOVERABLE_CONFIG_MANAGER_CODES = device_policy.OPERATION_CODES[device_policy.RESCAN]
+SAFE_DEVICE_CLASSES = device_policy.SAFE_DEVICE_CLASSES
+PROTECTED_DEVICE_CLASSES = device_policy.PROTECTED_DEVICE_CLASSES
+PROTECTED_NAME_TERMS = device_policy.PROTECTED_NAME_TERMS
 
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 _LOGGER = logging.getLogger(__name__)
@@ -36,12 +26,8 @@ def build_device_approval(instance_id):
 
 
 def _is_protected(device):
-    device_class = str(device.get("device_class") or "").strip().casefold()
-    name = str(device.get("name") or "").casefold()
-    return (
-        device_class in PROTECTED_DEVICE_CLASSES
-        or any(term in name for term in PROTECTED_NAME_TERMS)
-    )
+    """Windows identity only (class, Windows name, hardware IDs / PCI class code)."""
+    return device_policy.is_protected(device)
 
 
 def classify_device(device):
@@ -63,38 +49,43 @@ def classify_device(device):
         result["state"] = "healthy"
         result["diagnosis"] = "Device is reporting a healthy state."
         return result
-    if _is_protected(device):
+    # The central policy decides; the messages below only explain its answer.
+    decision = device_policy.decide(ACTION, device)
+    state = decision.get("state")
+    if decision["allowed"]:
+        result.update(
+            action=ACTION,
+            state="recoverable_candidate",
+            diagnosis=f"Device reports Configuration Manager code {code}; an approved instance-scoped rescan may allow PnP to re-detect it.",
+        )
+        if decision.get("usb_peripheral"):
+            result["usb_peripheral"] = True
+        return result
+    result["policy_reasons"] = decision.get("reasons") or []
+    if state == "protected":
         result["state"] = "protected"
         result["diagnosis"] = (
             "Device belongs to a protected or critical class; automated recovery is blocked. "
             "Use Device Manager or the device vendor for manual intervention."
         )
         return result
+    result["state"] = "manual_review"
     if not instance_id:
-        result["state"] = "manual_review"
         result["diagnosis"] = "Device instance ID is missing; safe instance-scoped recovery is unavailable."
-        return result
-    if device_class.casefold() not in SAFE_DEVICE_CLASSES:
-        result["state"] = "manual_review"
+    elif state == "class_not_allowed":
         result["diagnosis"] = f"Device class {device_class or 'unknown'} is outside the safe rescan allowlist. Manual investigation is recommended."
-        return result
-    if code not in RECOVERABLE_CONFIG_MANAGER_CODES:
+    elif state == "code_not_allowed":
         descriptions = {
-            22: "Windows reports that the device is disabled; AutoHeal will not enable it. Review it manually in Device Manager.",
+            22: "Windows reports that the device is disabled; a rescan does not enable it. Review it in Device Manager.",
             18: "Windows reports that the device driver configuration is incomplete and requires reinstallation. Driver changes are manual only.",
             28: "No driver is installed; AutoHeal will not install or modify drivers. Use the device vendor or Device Manager for manual intervention.",
             31: "Windows cannot load the driver; manual driver investigation in Device Manager or with the device vendor is required.",
         }
-        result["state"] = "manual_review"
         result["diagnosis"] = descriptions.get(
             code, f"Configuration Manager code {code!r} is not allowlisted for rescan recovery."
         )
-        return result
-    result.update(
-        action=ACTION,
-        state="recoverable_candidate",
-        diagnosis=f"Device reports Configuration Manager code {code}; an approved instance-scoped rescan may allow PnP to re-detect it.",
-    )
+    else:
+        result["diagnosis"] = " ".join(result["policy_reasons"]) or result["diagnosis"]
     return result
 
 
@@ -122,6 +113,7 @@ $device = Get-PnpDevice -InstanceId {_powershell_quote(instance_id)} -ErrorActio
     status = $device.Status
     config_manager_error_code = $device.ConfigManagerErrorCode
     instance_id = $device.InstanceId
+    hardware_ids = @($device.HardwareID)
 }} | ConvertTo-Json -Compress
 """
     completed = subprocess.run(
@@ -232,6 +224,8 @@ def rescan_approved_device(
     if eligibility["state"] != "recoverable_candidate":
         return finish("blocked", "Device state or class changed before the rescan; no action was taken.")
 
+    # Cooldown starts at the real attempt (success or failure), every caller alike.
+    os_recovery_cooldown.record(ACTION, instance_id)
     try:
         result["execution_attempted"] = True
         scan(instance_id)

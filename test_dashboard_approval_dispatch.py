@@ -55,6 +55,7 @@ class DashboardApprovalDispatchTests(unittest.TestCase):
         self.assertEqual(result["status"], "awaiting_approval")
         execute.assert_not_called()
 
+    @patch("healing.safety_gate._is_admin", new=lambda: True)  # test runs without admin
     def test_os_network_approval_dispatches_only_the_exact_action_without_followup_ai_loop(self):
         decision = {"selected_action": "flush_dns", "target_pid": None,
                     "target_process": None, "target_device": None}
@@ -69,6 +70,7 @@ class DashboardApprovalDispatchTests(unittest.TestCase):
         self.assertEqual(execute.call_args.kwargs["approval"], approval)
         loop.assert_not_called()
 
+    @patch("healing.safety_gate._is_admin", new=lambda: True)  # test runs without admin
     def test_existing_network_approval_still_uses_network_healing_loop(self):
         decision = {"selected_action": "flush_dns", "target_pid": None,
                     "target_process": None, "target_device": None}

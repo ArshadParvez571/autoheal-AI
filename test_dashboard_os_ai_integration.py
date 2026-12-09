@@ -3,7 +3,7 @@
 import ast
 from pathlib import Path
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 from agent import agent_controller
 from dashboard.os_repairs import (
@@ -75,11 +75,13 @@ class DashboardOSAIIntegrationTests(unittest.TestCase):
             "reason": "Current evidence supports the existing service action.",
             "confidence": "high", "manual_review": {"required": False, "recommendation": ""},
             "target_process": "BITS", "target_device": None, "target_pid": None,
+            "candidate_id": "proposal-bits",
         }
         scan = {"issues": [finding], "proposals": [proposal], "report": {"services": {}}}
         investigation = [{"tool": "investigate_windows_services", "result": {"status": "completed"}}]
         return finding, proposal, decision, scan, investigation
 
+    @patch("healing.safety_gate._is_admin", new=lambda: True)  # test runs without admin
     def test_valid_ai_recommendation_is_revalidated_and_staged_once(self):
         finding, proposal, decision, scan, investigation = self._approval_fixture()
         validated = dict(decision)
@@ -190,13 +192,16 @@ class DashboardOSAIIntegrationTests(unittest.TestCase):
 
     def test_finding_tool_mapping_reuses_report_and_keeps_one_finding_per_decision(self):
         expected = {
-            "Windows service": "investigate_windows_services",
-            "Windows Update": "investigate_windows_updates",
-            "Disk & Restore Health": "investigate_disk_restore_health",
-            "Device": "investigate_hardware_devices",
-            "Event log": "investigate_os_event_logs",
+            "Windows service": ("investigate_windows_services",),
+            "Windows Update": ("investigate_windows_updates",),
+            "Disk & Restore Health": ("investigate_disk_restore_health",),
+            "Device": ("investigate_hardware_devices",),
+            # Shared mapping: event-log findings also collect current service
+            # state, which the validator already required for service starts.
+            "Event log": ("investigate_os_event_logs", "investigate_windows_services"),
         }
-        for category, tool_name in expected.items():
+        for category, tool_names in expected.items():
+            tool_name = tool_names[0]
             with self.subTest(category=category):
                 issue = _finding(category, "target-" + category)
                 scan = {"report": {"marker": category}, "issues": [issue], "proposals": []}
@@ -209,8 +214,9 @@ class DashboardOSAIIntegrationTests(unittest.TestCase):
                      patch.object(agent_controller, "validate_os_decision",
                                   return_value=output) as validate:
                     result = investigate_os_finding(scan, issue)
-                execute.assert_called_once_with(tool_name, arguments={},
-                                                health_report=scan["report"])
+                self.assertEqual(execute.call_args_list, [
+                    call(name, arguments={}, health_report=scan["report"])
+                    for name in tool_names])
                 submitted = decide.call_args.args[0]["os_findings"]
                 self.assertEqual(len(submitted), 1)
                 self.assertEqual(submitted[0]["target"], issue["target"])
@@ -260,6 +266,7 @@ class DashboardOSAIIntegrationTests(unittest.TestCase):
     def test_presentation_contains_validated_diagnosis_evidence_action_and_manual_guidance(self):
         result = {
             "status": "completed",
+            "decision_source": "ai",  # a validated AI reply (labelled by investigate_os_finding)
             "decision": {
                 **_decision(_finding(), "start_windows_service"),
                 "repair_required": True, "target_process": "BITS",
@@ -377,6 +384,51 @@ class DashboardOSAIIntegrationTests(unittest.TestCase):
             investigate_os_finding(scan, issue)
         execute.assert_not_called()
         dispatch.assert_not_called()
+
+
+class DashboardOSCandidateChoiceTests(unittest.TestCase):
+    """The dashboard hands the AI every candidate and binds approval to its choice."""
+
+    def _fixture(self):
+        return DashboardOSAIIntegrationTests(
+            "test_valid_ai_recommendation_is_revalidated_and_staged_once")._approval_fixture()
+
+    def test_investigation_receives_every_candidate_for_the_finding_only(self):
+        finding, proposal, _decision, scan, _ = self._fixture()
+        restore = {"proposal_id": "proposal-restore-bits", "selected_action": "restore_service_startup_type",
+                   "target_process": "BITS", "finding_category": "Windows service", "finding_target": "BITS"}
+        other = {"proposal_id": "proposal-w32time", "selected_action": "start_windows_service",
+                 "issue": "Windows Service Issue", "target_process": "W32Time"}
+        scan = {**scan, "proposals": [proposal, restore, other]}
+        captured = {}
+
+        def fake_decide(domain, system_data, investigations, **kwargs):
+            captured.update(system_data)
+            return {"decisions": []}
+
+        with patch.object(agent_controller, "execute_investigation",
+                          return_value={"status": "completed", "result": {}}), \
+             patch("agent.decision_engine.decide", side_effect=fake_decide), \
+             patch.object(agent_controller, "execute_auto_repair") as execute:
+            investigate_os_finding(scan, finding, proposal)
+        execute.assert_not_called()
+        self.assertEqual([item["proposal_id"] for item in captured["os_proposals"]],
+                         ["proposal-bits", "proposal-restore-bits"])
+
+    @patch("healing.safety_gate._is_admin", new=lambda: True)
+    def test_staging_rejects_a_candidate_other_than_the_bound_proposal(self):
+        finding, proposal, decision, scan, investigation = self._fixture()
+        validated = {**decision, "candidate_id": "proposal-restore-bits"}
+        with patch.object(agent_controller, "validate_os_decision", return_value=validated):
+            prepared = prepare_os_ai_approval(
+                scan, decision, investigation, decision["issue_id"], proposal["proposal_id"])
+        self.assertEqual(prepared["status"], "rejected")
+        self.assertNotIn("approval_request", prepared)
+
+    def test_dashboard_binds_approval_to_the_ai_chosen_candidate(self):
+        source = Path(__file__).with_name("dashboard").joinpath("app.py").read_text(encoding="utf-8")
+        self.assertIn('item.get("proposal_id") == decision.get("candidate_id")', source)
+        self.assertIn('decision.get("issue_id"), chosen_proposal.get("proposal_id"),', source)
 
 
 if __name__ == "__main__":

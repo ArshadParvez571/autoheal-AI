@@ -16,6 +16,11 @@ def sampled_network(*, internet=True, dns=True, loss=0, latency=24, status="Up",
         "active_adapters": ([{"name": "Wi-Fi", "physical": True, "virtual": False}]
                              if status == "Up" else []),
         "adapter_states": adapters, "gateway_reachable": gateway,
+        "target_adapter": {"name": "Wi-Fi", "status": status,
+                           "unique": True, "active": status == "Up",
+                           "physical": True, "internet_reachable": internet,
+                           "packet_loss_pct": loss},
+        "independent_connection_available": True,
     }
 
 
@@ -54,7 +59,7 @@ class NetworkDiagnosisTests(unittest.TestCase):
 class NetworkProbeTests(unittest.TestCase):
     def _check(self, *, internet, dns, loss=0, status="Up", gateway=None):
         calls = {"count": 0}
-        def tcp(*_args):
+        def tcp(*_args, **_kwargs):
             index = calls["count"]
             calls["count"] += 1
             ok = internet and (loss == 0 or index % 3 == 0)

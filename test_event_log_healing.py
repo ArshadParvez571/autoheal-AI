@@ -20,6 +20,11 @@ def event(source="Service Control Manager", event_id=7031, message="The wuauserv
     }
 
 
+# Current monitor snapshot of a service that is expected to run but is stopped.
+ELIGIBLE_WUAUSERV = {"name": "wuauserv", "status": "Stopped", "healthy": False,
+                     "start_type": "automatic", "state_expectation": "should_run"}
+
+
 def group_for(item):
     return event_log_healing.group_event_records([item])[0]
 
@@ -36,9 +41,10 @@ class EventLogHealingTests(unittest.TestCase):
         event_log_healing.clear_cooldowns()
         os_recovery_cooldown.clear()
 
-    def decisions_for_events(self, events):
+    def decisions_for_events(self, events, services=None):
         report = agent_controller.summarize_system_health_report({
             "event_logs": {"events": events, "summary": {"Error": len(events)}},
+            **({"services": {"services": services}} if services else {}),
         })
         response = type("Response", (), {"choices": [type("Choice", (), {
             "message": type("Message", (), {
@@ -52,7 +58,9 @@ class EventLogHealingTests(unittest.TestCase):
             )
 
     def test_agent_proposes_one_repair_for_grouped_known_events(self):
-        decisions = self.decisions_for_events([event(), event(), event()])
+        # A start needs current evidence that the service should be running.
+        decisions = self.decisions_for_events(
+            [event(), event(), event()], services=[ELIGIBLE_WUAUSERV])
         proposals = [item for item in decisions if item.get("event_log_group")]
         self.assertEqual(len(proposals), 1)
         self.assertEqual(proposals[0]["selected_action"], "start_windows_service")
@@ -68,8 +76,7 @@ class EventLogHealingTests(unittest.TestCase):
     def test_duplicate_service_and_event_proposals_merge_event_evidence(self):
         report = agent_controller.summarize_system_health_report({
             "services": {"services": [{
-                "name": "wuauserv", "display_name": "Windows Update",
-                "status": "Stopped", "healthy": True, "start_type": "manual",
+                **ELIGIBLE_WUAUSERV, "display_name": "Windows Update",
             }]},
             "event_logs": {"events": [event()], "summary": {"Error": 1}},
         })

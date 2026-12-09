@@ -17,10 +17,12 @@ from monitoring.os_update_monitor import get_windows_update_status
 from monitoring.os_activation_monitor import get_windows_activation_status
 from monitoring.os_disk_health import get_disk_health
 from monitoring.os_hardware_info import get_hardware_info
-from monitoring.os_device_health import get_device_health
+from monitoring.os_device_health import get_device_health, get_device_inventory
 from monitoring.os_tpm_bitlocker import get_tpm_bitlocker_health
 from monitoring.os_service_recovery import get_service_recovery_configuration
 from monitoring.os_restore_health import get_restore_health
+from monitoring.service_inventory import get_windows_service_inventory
+from monitoring.os_integrity_monitor import get_component_store_health
 
 
 def _collect_resources():
@@ -163,13 +165,16 @@ def _assess_report(report):
 def _report_section_timings(timings):
     """Map collector timings to dashboard-facing diagnostic groups."""
     return {
-        "services": timings.get("services", 0.0) + timings.get("service_recovery", 0.0),
+        "services": (timings.get("services", 0.0) + timings.get("service_recovery", 0.0)
+                     + timings.get("service_inventory", 0.0)),
         "windows_update": timings.get("windows_update", 0.0),
         "disk_restore": timings.get("disk_health", 0.0) + timings.get("restore_health", 0.0),
-        "hardware_devices": timings.get("hardware", 0.0) + timings.get("device_health", 0.0),
+        "hardware_devices": (timings.get("hardware", 0.0) + timings.get("device_health", 0.0)
+                             + timings.get("device_inventory", 0.0)),
         "event_logs": timings.get("event_logs", 0.0),
         "network": timings.get("network", 0.0),
         "security": timings.get("security_health", 0.0),
+        "system_integrity": timings.get("integrity", 0.0),
         "restart_history": timings.get("restart", 0.0),
     }
 
@@ -195,6 +200,7 @@ def get_system_health_report(*, precollected=None, progress=None, max_workers=2)
         "os": {},
         "services": {},
         "service_recovery": {},
+        "service_inventory": {},
         "event_logs": {},
         "restart": {},
         "windows_update": {},
@@ -203,7 +209,9 @@ def get_system_health_report(*, precollected=None, progress=None, max_workers=2)
         "restore_health": {},
         "hardware": {},
         "device_health": {},
+        "device_inventory": {},
         "security_health": {},
+        "integrity": {},
         "overall_status": "HEALTHY",
         "issues": [],
         "errors": [],
@@ -232,6 +240,8 @@ def get_system_health_report(*, precollected=None, progress=None, max_workers=2)
         ("os", get_os_info),
         ("services", get_windows_services_status),
         ("service_recovery", get_service_recovery_configuration),
+        # Read-only inventory of every installed service (display and diagnosis only).
+        ("service_inventory", get_windows_service_inventory),
         ("event_logs", get_windows_event_logs),
         ("restart", get_restart_status),
         ("windows_update", get_windows_update_status),
@@ -240,17 +250,24 @@ def get_system_health_report(*, precollected=None, progress=None, max_workers=2)
         ("restore_health", get_restore_health),
         ("hardware", get_hardware_info),
         ("device_health", get_device_health),
+        # Read-only inventory of every connected device (Driver Health; no properties).
+        ("device_inventory", get_device_inventory),
         ("security_health", get_tpm_bitlocker_health),
+        # Read-only DISM /CheckHealth (runs only with administrator rights).
+        ("integrity", get_component_store_health),
     )
 
     report_keys = {
         "resources": "resources", "network": "network", "os": "os",
         "services": "services", "service_recovery": "service_recovery",
+        "service_inventory": "service_inventory",
         "event_logs": "event_logs", "restart": "restart",
         "windows_update": "windows_update", "activation": "activation",
         "disk_health": "disk_health", "restore_health": "restore_health",
         "hardware": "hardware", "device_health": "device_health",
+        "device_inventory": "device_inventory",
         "security_health": "security_health",
+        "integrity": "integrity",
     }
     pending = []
     for section, monitor in monitors:

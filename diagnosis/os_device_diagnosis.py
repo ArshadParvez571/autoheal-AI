@@ -157,7 +157,18 @@ def diagnose_device(device, recovery=None, *, system_manufacturer=None, system_m
             "official guidance. AutoHeal will not install, remove, disable, or update drivers."
         )
 
+    # Stage 4: read-only identification and driver-source guidance (codes 18/28 only).
+    from diagnosis.driver_source import driver_source_guidance
+    try:
+        driver_source = driver_source_guidance(
+            device, system_manufacturer=_usable_hardware_value(system_manufacturer),
+            system_model=_usable_hardware_value(system_model),
+            model_name=_PCI_DEVICE_NAMES.get((vendor_id, device_id)))
+    except Exception:
+        driver_source = None
+
     return {
+        "driver_source": driver_source,
         "hardware_vendor": vendor or "Not identified from the available hardware IDs",
         "vendor_id": vendor_id,
         "device_id": device_id,

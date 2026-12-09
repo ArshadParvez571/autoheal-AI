@@ -43,6 +43,7 @@ from monitoring.network_monitor import (
     dns_probe, NETWORK_DNS_TEST_HOSTS, NETWORK_DNS_TIMEOUT,
 )
 from healing.repair_approval import approval_matches, awaiting_approval_result
+from healing.repair_registry import actions_for_domains
 
 
 # Only plain adapter names are accepted (no quotes or command characters).
@@ -134,9 +135,12 @@ def adapter_restart_justified(network):
     done when the network is down or very unreliable.
     """
 
+    target = network.get("target_adapter") or {}
+    loss = target.get("packet_loss_pct")
     return (
-        not network["internet_reachable"]
-        or network["packet_loss_pct"] >= NETWORK_ADAPTER_RESTART_LOSS_PCT
+        target.get("internet_reachable") is False
+        or (isinstance(loss, (int, float))
+            and loss >= NETWORK_ADAPTER_RESTART_LOSS_PCT)
     )
 
 
@@ -194,6 +198,88 @@ def configured_adapter_status(network):
     if len(matches) != 1:
         return None
     return matches[0].get("status")
+
+
+def network_action_is_justified(action, network, attempted_actions=()):
+    """Apply fail-closed diagnostic policy shared by selector and validator."""
+    attempted_actions = set(attempted_actions or ())
+    if action in attempted_actions or not isinstance(network, dict):
+        return False
+
+    target = network.get("target_adapter") or {}
+    target_is_safe = (
+        target.get("unique") is True
+        and target.get("active") is True
+        and target.get("physical") is True
+        and bool(target.get("name"))
+    )
+
+    if action in {"restore_dns_server", "switch_dns_server"}:
+        config = network.get("dns_configuration") or {}
+        common_dns_evidence = (
+            network.get("dns_working") is False
+            and network.get("internet_reachable") is True
+            and bool(config.get("servers"))
+            and config.get("configured_server_reachable") is False
+            and config.get("adapter") == target.get("name")
+            and target_is_safe
+        )
+        if not common_dns_evidence:
+            return False
+
+        if action == "restore_dns_server":
+            return (
+                NETWORK_ALLOW_DNS_RESTORE
+                and config.get("dns_managed_by_dhcp") is False
+                and target.get("dhcp_enabled") is True
+            )
+
+        try:
+            fallback = tuple(NETWORK_FALLBACK_DNS_SERVERS)
+            fallback_valid = len(fallback) == 2 and all(
+                _is_ipv4_address(item) for item in fallback
+            )
+        except TypeError:
+            fallback_valid = False
+        return (
+            NETWORK_ALLOW_DNS_SWITCH
+            and config.get("configured_dns_matches_fallback") is False
+            and config.get("dns_managed_by_dhcp") in (True, False)
+            and fallback_valid
+            and (
+                config.get("dns_managed_by_dhcp") is True
+                or not NETWORK_ALLOW_DNS_RESTORE
+            )
+        )
+
+    if action == "renew_ip":
+        return (
+            NETWORK_ALLOW_RENEW_IP
+            and network.get("internet_reachable") is False
+            and target_is_safe
+            and target.get("dhcp_enabled") is True
+            and target.get("has_usable_ipv4") is False
+            and target.get("status") == "Up"
+            and network.get("wifi_radio") not in {"Off", "Disabled"}
+        )
+
+    if action == "restart_network_adapter":
+        loss = target.get("packet_loss_pct")
+        severe_loss = (
+            isinstance(loss, (int, float))
+            and loss >= NETWORK_ADAPTER_RESTART_LOSS_PCT
+        )
+        adapter_failure = target.get("internet_reachable") is False
+        return (
+            NETWORK_ALLOW_ADAPTER_RESTART
+            and (adapter_failure or severe_loss)
+            and target_is_safe
+            and target.get("status") == "Up"
+            and network.get("independent_connection_available") is True
+            and network.get("wifi_radio") not in {"Off", "Disabled"}
+        )
+
+    return False
 
 
 def step_wifi_radio_on(network):
@@ -255,8 +341,37 @@ def step_wifi_radio_on(network):
     }
 
 
+def resolve_reconnect_profile(network):
+    """
+    Pick the one saved Wi-Fi profile reconnect_wifi may use: (profile, problem).
+
+    NETWORK_WIFI_PROFILE wins when set. Otherwise exactly one saved, secured
+    network must be in range; zero or several is ambiguous -> no profile.
+    """
+    if NETWORK_WIFI_PROFILE:
+        if SAFE_ADAPTER_NAME.match(NETWORK_WIFI_PROFILE):
+            return NETWORK_WIFI_PROFILE, None
+        return None, "The Wi-Fi profile name contains unsupported characters."
+
+    evidence = (network or {}).get("wifi_reconnect")
+    if not isinstance(evidence, dict) or evidence.get("error"):
+        return None, "Saved Wi-Fi networks in range could not be read."
+    candidates = evidence.get("candidates")
+    if not isinstance(candidates, list) or not candidates:
+        return None, "No saved, secured (WPA) Wi-Fi network is in range."
+    if len(candidates) > 1:
+        return None, (
+            "More than one saved, secured Wi-Fi network is in range "
+            f"({', '.join(map(str, candidates))}); choose one manually."
+        )
+    profile = candidates[0]
+    if not isinstance(profile, str) or not SAFE_ADAPTER_NAME.match(profile):
+        return None, "The Wi-Fi profile name contains unsupported characters."
+    return profile, None
+
+
 def step_connect_wifi(network):
-    """Reconnect to a saved Wi-Fi network (needs NETWORK_WIFI_PROFILE)."""
+    """Reconnect to the one saved Wi-Fi network chosen by resolve_reconnect_profile."""
 
     if configured_adapter_status(network) != "Disconnected":
         return {
@@ -276,24 +391,11 @@ def step_connect_wifi(network):
             "detail": "The Wi-Fi radio is not on."
         }
 
-    if not NETWORK_WIFI_PROFILE:
-        return {
-            "step": "connect_wifi",
-            "status": "skipped",
-            "detail": (
-                "Set NETWORK_WIFI_PROFILE in config.py to reconnect "
-                "automatically (Windows normally reconnects by itself)."
-            )
-        }
+    profile, problem = resolve_reconnect_profile(network)
+    if not profile:
+        return {"step": "connect_wifi", "status": "skipped", "detail": problem}
 
-    if not SAFE_ADAPTER_NAME.match(NETWORK_WIFI_PROFILE):
-        return {
-            "step": "connect_wifi",
-            "status": "skipped",
-            "detail": "The Wi-Fi profile name contains unsupported characters."
-        }
-
-    command = ["netsh", "wlan", "connect", f"name={NETWORK_WIFI_PROFILE}"]
+    command = ["netsh", "wlan", "connect", f"name={profile}"]
 
     if NETWORK_ADAPTER_NAME and SAFE_ADAPTER_NAME.match(NETWORK_ADAPTER_NAME):
         command.append(f"interface={NETWORK_ADAPTER_NAME}")
@@ -303,7 +405,8 @@ def step_connect_wifi(network):
     return {
         "step": "connect_wifi",
         "status": "done" if ok else "failed",
-        "detail": output or f"Reconnect to '{NETWORK_WIFI_PROFILE}' requested."
+        "detail": output or f"Reconnect to '{profile}' requested.",
+        "profile": profile,
     }
 
 
@@ -398,6 +501,9 @@ def step_restore_dns_server(network, admin):
     """Restore the diagnosed active adapter to DHCP/router-provided DNS."""
     config = network.get("dns_configuration") or {}
     adapter_name = config.get("adapter")
+    if not network_action_is_justified("restore_dns_server", network):
+        return {"step": "restore_dns_server", "status": "skipped",
+                "detail": "Diagnostics do not confirm a unique active DHCP adapter and an unreachable manually configured resolver."}
     if (network.get("dns_working") or not network.get("internet_reachable")
             or not config.get("servers")
             or config.get("configured_server_reachable", True)):
@@ -415,16 +521,60 @@ def step_restore_dns_server(network, admin):
     if not adapter_name or not SAFE_ADAPTER_NAME.match(adapter_name):
         return {"step": "restore_dns_server", "status": "skipped",
                 "detail": "No safely identified active adapter is available."}
+
+    previous = get_dns_configuration(adapter_name, test_reachability=False)
+    if (not previous or previous.get("adapter") != adapter_name
+            or previous.get("dns_managed_by_dhcp") is not False):
+        return {"step": "restore_dns_server", "status": "failed",
+                "adapter": adapter_name, "dns_configuration_changed": False,
+                "detail": "Could not save the adapter's previous DNS configuration; no change was made."}
+    previous_servers = list(previous.get("servers") or [])
     script = (f"Set-DnsClientServerAddress -InterfaceAlias '{adapter_name}' "
               "-ResetServerAddresses -ErrorAction Stop")
     ok, output = run_command(
         ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script], 30
     )
-    return {"step": "restore_dns_server", "status": "done" if ok else "failed",
+    if not ok:
+        return {"step": "restore_dns_server", "status": "failed",
+                "adapter": adapter_name, "dns_configuration_changed": False,
+                "detail": output or "Windows could not restore automatic DNS."}
+
+    applied = get_dns_configuration(adapter_name, test_reachability=True)
+    verified = bool(
+        applied and applied.get("adapter") == adapter_name
+        and applied.get("dns_managed_by_dhcp") is True
+        and applied.get("configured_server_reachable") is True
+    )
+    if verified:
+        return {"step": "restore_dns_server", "status": "done",
+                "adapter": adapter_name, "dns_configuration_changed": True,
+                "dns_servers_before": previous_servers,
+                "dns_servers_after": list(applied.get("servers") or []),
+                "dns_resolution_verified": True,
+                "detail": "Adapter DNS was restored to DHCP and direct DNS resolution succeeded."}
+
+    try:
+        restored, restore_output = set_adapter_ipv4_dns(adapter_name, previous_servers)
+    except KeyboardInterrupt:
+        restored, restore_output = False, "rollback interrupted by user"
+    restored_config = (
+        get_dns_configuration(adapter_name, test_reachability=False) if restored else None
+    )
+    rollback_verified = bool(
+        restored_config and restored_config.get("adapter") == adapter_name
+        and list(restored_config.get("servers") or []) == previous_servers
+        and restored_config.get("dns_managed_by_dhcp") is False
+    )
+    detail = "DHCP DNS did not verify as reachable after restoration."
+    detail += (" Previous DNS settings were restored." if rollback_verified else
+               f" Rollback could not be verified: {restore_output or 'previous DNS settings were not confirmed'}.")
+    return {"step": "restore_dns_server", "status": "failed",
             "adapter": adapter_name,
-            "dns_configuration_changed": bool(ok),
-            "detail": output or ("Adapter DNS reset to automatic/DHCP DNS." if ok
-                                  else "Windows could not restore automatic DNS.")}
+            "dns_configuration_changed": False if rollback_verified else None,
+            "dns_servers_before": previous_servers,
+            "dns_servers_after": list((applied or {}).get("servers") or []),
+            "dns_resolution_verified": False, "rollback_attempted": True,
+            "rollback_verified": rollback_verified, "detail": detail}
 
 
 def set_adapter_ipv4_dns(adapter_name, servers):
@@ -456,7 +606,7 @@ def set_adapter_ipv4_dns(adapter_name, servers):
 def _is_ipv4_address(value):
     try:
         return ipaddress.ip_address(value).version == 4
-    except ValueError:
+    except (TypeError, ValueError):
         return False
 
 
@@ -464,6 +614,13 @@ def step_switch_dns_server(network, admin):
     """Switch only the diagnosed adapter to Cloudflare IPv4 DNS transactionally."""
     config = network.get("dns_configuration") or {}
     adapter_name = config.get("adapter")
+    # Reaching this step requires exact-action approval in the public executor;
+    # that approval can express an explicit preference for public DNS.
+    if not network_action_is_justified(
+        "switch_dns_server", network, attempted_actions=("restore_dns_server",)
+    ):
+        return {"step": "switch_dns_server", "status": "skipped",
+                "detail": "Diagnostics do not establish an eligible DNS policy and unique active adapter."}
     if network.get("dns_working") or not network.get("internet_reachable"):
         return {"step": "switch_dns_server", "status": "skipped",
                 "detail": "Diagnostics do not confirm an isolated DNS failure."}
@@ -497,7 +654,11 @@ def step_switch_dns_server(network, admin):
         return {"step": "switch_dns_server", "status": "failed", "adapter": adapter_name,
                 "detail": "Could not save the adapter's current IPv4 DNS configuration; no change was made."}
     previous = list(current.get("servers") or [])
-    if [item.strip() for item in previous] == list(fallback):
+    previous_managed_by_dhcp = current.get("dns_managed_by_dhcp")
+    if not isinstance(previous_managed_by_dhcp, bool):
+        return {"step": "switch_dns_server", "status": "failed", "adapter": adapter_name,
+                "detail": "Could not confirm whether previous DNS was DHCP-managed; no change was made."}
+    if {item.strip() for item in previous} == {item.strip() for item in fallback}:
         return {"step": "switch_dns_server", "status": "skipped", "adapter": adapter_name,
                 "dns_servers_before": previous, "dns_servers_after": previous,
                 "detail": "Cloudflare DNS is already configured on this adapter."}
@@ -511,17 +672,23 @@ def step_switch_dns_server(network, admin):
         changed, output, interrupted = False, "DNS command interrupted by user", True
 
     def rollback():
+        rollback_servers = [] if previous_managed_by_dhcp else previous
         try:
-            restored, restore_output = set_adapter_ipv4_dns(adapter_name, previous)
+            restored, restore_output = set_adapter_ipv4_dns(adapter_name, rollback_servers)
         except KeyboardInterrupt:
             return False, "rollback interrupted by user", False
         restored_config = get_dns_configuration(adapter_name, test_reachability=False) if restored else None
-        rollback_verified = bool(
-            restored_config and restored_config.get("adapter") == adapter_name
-            and list(restored_config.get("servers") or []) == previous
-        )
-        if not previous and restored:
-            rollback_verified = bool(restored_config and not restored_config.get("servers"))
+        if previous_managed_by_dhcp:
+            rollback_verified = bool(
+                restored_config and restored_config.get("adapter") == adapter_name
+                and restored_config.get("dns_managed_by_dhcp") is True
+            )
+        else:
+            rollback_verified = bool(
+                restored_config and restored_config.get("adapter") == adapter_name
+                and list(restored_config.get("servers") or []) == previous
+                and restored_config.get("dns_managed_by_dhcp") is False
+            )
         return restored, restore_output, rollback_verified
 
     if not changed:
@@ -557,7 +724,8 @@ def step_switch_dns_server(network, admin):
     else:
         reason += " Previous IPv4 DNS settings were restored."
     return {"step": "switch_dns_server", "status": "failed", "adapter": adapter_name,
-            "dns_configuration_changed": False, "dns_servers_before": previous,
+            "dns_configuration_changed": False if rollback_verified else None,
+            "dns_servers_before": previous,
             "dns_servers_after": applied_servers, "dns_resolution_verified": False,
             "rollback_attempted": True, "rollback_verified": rollback_verified,
             "interrupted": interrupted,
@@ -598,6 +766,10 @@ def step_renew_ip(network, admin):
                 f"could be selected ({selection_problem or 'adapter selection failed'})."
             ),
         }
+
+    if not network_action_is_justified("renew_ip", network):
+        return {"step": "renew_ip", "status": "skipped",
+                "detail": "DHCP and IPv4 lease evidence do not confirm an address assignment problem."}
 
     if not isinstance(adapter_name, str) or not SAFE_ADAPTER_NAME.fullmatch(adapter_name):
         return {
@@ -653,6 +825,10 @@ def step_restart_adapter(network, admin):
         return {"step": "restart_adapter", "status": "skipped",
                 "detail": "Adapter restart was blocked because a remote session may depend on this connection."}
 
+    if not network_action_is_justified("restart_network_adapter", network):
+        return {"step": "restart_adapter", "status": "skipped",
+                "detail": "Restart requires a unique active physical adapter and an independently reachable network connection."}
+
     adapter_name, problem = choose_adapter(network)
 
     if not adapter_name:
@@ -681,26 +857,23 @@ def step_restart_adapter(network, admin):
     }
 
 
-NETWORK_REPAIR_ACTIONS = {
-    "enable_wifi_radio",
-    "enable_network_adapter",
-    "reconnect_wifi",
-    "flush_dns",
-    "restore_dns_server",
-    "switch_dns_server",
-    "renew_ip",
-    "restart_network_adapter",
-}
+# The 8 registered network repairs (healing/repair_registry.py).
+NETWORK_REPAIR_ACTIONS = actions_for_domains("network")
 
 
-def execute_network_repair_action(action, approval=None):
-    """Run one known network repair and report its measured effect."""
+def execute_network_repair_action(action, approval=None, target_network=None):
+    """Run one known network repair and report its measured effect.
+
+    target_network is the Wi-Fi profile bound into a reconnect_wifi approval.
+    """
 
     if action not in NETWORK_REPAIR_ACTIONS:
         return {"status": "blocked", "reason": "Unsupported network repair action."}
 
-    if not approval_matches(approval, action):
-        return awaiting_approval_result(action)
+    target = target_network if action == "reconnect_wifi" else None
+    if not approval_matches(approval, action, target_device=target):
+        # Pass the approval on so an explicit denial is reported as "denied".
+        return awaiting_approval_result(action, target_device=target, approval=approval)
 
     if not AUTO_HEAL_NETWORK_ENABLED:
         return {"status": "blocked", "action": action,
@@ -715,6 +888,17 @@ def execute_network_repair_action(action, approval=None):
                 "network_improved": False, "network_recovered": True,
                 "final_network_healthy": True, "verification_performed": True,
                 "verification_result": "healthy"}
+
+    if action == "reconnect_wifi":
+        # The approval names one network; fresh evidence must still pick that same one.
+        profile, problem = resolve_reconnect_profile(before)
+        if not profile or profile != target:
+            return {"status": "blocked", "action": action, "attempted": False,
+                    "action_succeeded": False, "network_before": before,
+                    "reason": problem or (
+                        f"The approved Wi-Fi network '{target}' is no longer the "
+                        f"one selected now ('{profile}'); approve again."
+                    )}
 
     admin = is_admin()
     runners = {
@@ -766,7 +950,7 @@ def execute_network_repair_action(action, approval=None):
         ),
         "network_improved": improved,
         "network_recovered": recovered,
-        "dns_configuration_changed": bool(step.get("dns_configuration_changed")),
+        "dns_configuration_changed": step.get("dns_configuration_changed"),
         "interrupted": bool(step.get("interrupted")),
         "step": step,
         "network_before": before,

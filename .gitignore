@@ -4,7 +4,9 @@ venv/
 __pycache__/
 *.pyc
 .pytest_cache/
-logs/
+# Keep the logs/ code in Git; ignore only runtime data (e.g. system_history.json).
+logs/*
+!logs/*.py
 .vscode/
 .idea/
 .DS_Store

@@ -1,0 +1,12 @@
+# AutoHeal AI — Windows only. Install with:  pip install -r requirements.txt
+# Minimum versions are the ones the project was tested with.
+
+# App
+psutil>=7.2.2
+openai>=3.49.0
+python-dotenv>=1.2.4
+streamlit>=1.67.0
+
+# Tests
+pytest>=9.2.0
+httpx>=0.28.1

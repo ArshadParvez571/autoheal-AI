@@ -1,6 +1,6 @@
 """Opt-in, bounded live CPU-priority test for Windows.
 
-Run interactively from the project root with: py test_live_cpu_priority.py
+Run interactively from the project root with: py manual_live_cpu_priority.py
 This script is intentionally not run by the project test suite.
 """
 

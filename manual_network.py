@@ -1,8 +1,8 @@
 """
 Manual network test for AutoHeal AI.
 
-    python test_network.py           -> only MEASURES the network (changes nothing)
-    python test_network.py --heal    -> also runs the repair sequence (asks first)
+    python manual_network.py         -> only MEASURES the network (changes nothing)
+    python manual_network.py --heal  -> also runs the repair sequence (asks first)
 
 Run it from the project folder. For the repair steps that need
 administrator rights, open your terminal as administrator.

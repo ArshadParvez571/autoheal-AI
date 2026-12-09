@@ -19,78 +19,104 @@ def _property_values(device, key):
     return [value.text for value in prop.findall("Value") if value.text] if prop is not None else []
 
 
+def _property_problem_code(device):
+    """Read DEVPKEY_Device_ProblemCode ("0x00000016" or "22"); None if missing or unreadable."""
+    values = _property_values(device, "DEVPKEY_Device_ProblemCode")
+    if not values:
+        return None
+    text = values[0].strip()
+    try:
+        code = int(text, 16) if text.casefold().startswith("0x") else int(text, 10)
+    except ValueError:
+        return None
+    return code if code >= 0 else None
+
+
+def _node_problem_code(node):
+    code_node = node.find("ProblemCode")
+    try:
+        code = int(code_node.text) if code_node is not None and code_node.text else None
+    except (TypeError, ValueError):
+        code = None
+    if code_node is None:
+        # Disabled devices (code 22) carry no <ProblemCode> element; PnPUtil
+        # reports the code only as a device property.
+        code = _property_problem_code(node)
+    return code
+
+
 def parse_pnputil_devices(output):
     """Parse PnPUtil's read-only XML inventory into problem-device records."""
     root = ET.fromstring(output)
     devices = []
     for node in root.findall("Device"):
-        code_node = node.find("ProblemCode")
-        try:
-            code = int(code_node.text) if code_node is not None and code_node.text else None
-        except (TypeError, ValueError):
-            code = None
+        code = _node_problem_code(node)
         if code is None or code == 0:
             continue
-
-        hardware_ids = [value.text for value in node.findall("./HardwareIds/HardwareId")
-                        if value.text]
-        if not hardware_ids:
-            hardware_ids = _property_values(node, "DEVPKEY_Device_HardwareIds")
-        instance_id = node.get("InstanceId") or next(
-            iter(_property_values(node, "DEVPKEY_Device_InstanceId")), None
-        )
-        matching_drivers = []
-        for driver in node.findall("./MatchingDrivers/DriverName"):
-            matching_drivers.append({
-                "inf_name": driver.get("DriverName"),
-                "original_name": driver.findtext("OriginalName"),
-                "provider": driver.findtext("ProviderName"),
-                "description": driver.findtext("DriverDescription") or driver.findtext("OriginalName"),
-                "version": driver.findtext("DriverVersion"),
-                "signer": driver.findtext("SignerName"),
-                "matching_device_id": driver.findtext("MatchingDeviceId"),
-                "rank": driver.findtext("Rank"),
-                "status": driver.findtext("Status"),
-            })
-
-        driver_values = _property_values(node, _DEVICE_DRIVER_PROPERTIES + "[3]")
-        inf_paths = _property_values(node, _DEVICE_DRIVER_PROPERTIES + "[7]")
-        installed_driver = None
-        if driver_values or inf_paths:
-            identity = driver_values[0] if driver_values else None
-            version = None
-            description = None
-            if identity:
-                parts = identity.split(":")
-                if len(parts) >= 5:
-                    description, version = parts[-3], parts[-2]
-            installed_driver = {
-                "inf_path": inf_paths[0] if inf_paths else None,
-                "identity": identity,
-                "description": description,
-                "version": version,
-            }
-
-        manufacturer = (node.findtext("ManufacturerName")
-                        or next(iter(_property_values(node, "DEVPKEY_Device_Manufacturer")), None))
-        problem_status = node.findtext("ProblemStatus")
-        if not problem_status:
-            problem_values = _property_values(node, "DEVPKEY_Device_ProblemStatus")
-            problem_status = problem_values[0] if problem_values else None
-        devices.append({
-            "name": node.findtext("DeviceDescription") or node.findtext("./Properties/Property[@Key='DEVPKEY_Device_DeviceDesc']/Value"),
-            "device_class": node.findtext("ClassName"),
-            "status": node.findtext("Status") or "Problem",
-            "config_manager_error_code": code,
-            "problem_status": problem_status,
-            "instance_id": instance_id,
-            "hardware_ids": hardware_ids,
-            "manufacturer": manufacturer,
-            "installed_driver": installed_driver,
-            "matching_drivers": matching_drivers,
-            "has_error": True,
-        })
+        devices.append({**_device_record(node, code), "has_error": True})
     return devices
+
+
+def _device_record(node, code):
+    """One PnPUtil <Device> node as an AutoHeal device record (no state change)."""
+    hardware_ids = [value.text for value in node.findall("./HardwareIds/HardwareId")
+                    if value.text]
+    if not hardware_ids:
+        hardware_ids = _property_values(node, "DEVPKEY_Device_HardwareIds")
+    instance_id = node.get("InstanceId") or next(
+        iter(_property_values(node, "DEVPKEY_Device_InstanceId")), None
+    )
+    matching_drivers = []
+    for driver in node.findall("./MatchingDrivers/DriverName"):
+        matching_drivers.append({
+            "inf_name": driver.get("DriverName"),
+            "original_name": driver.findtext("OriginalName"),
+            "provider": driver.findtext("ProviderName"),
+            "class_name": driver.findtext("ClassName"),
+            "description": driver.findtext("DriverDescription") or driver.findtext("OriginalName"),
+            "version": driver.findtext("DriverVersion"),
+            "signer": driver.findtext("SignerName"),
+            "matching_device_id": driver.findtext("MatchingDeviceId"),
+            "rank": driver.findtext("Rank"),
+            "status": driver.findtext("Status"),
+        })
+
+    driver_values = _property_values(node, _DEVICE_DRIVER_PROPERTIES + "[3]")
+    inf_paths = _property_values(node, _DEVICE_DRIVER_PROPERTIES + "[7]")
+    installed_driver = None
+    if driver_values or inf_paths:
+        identity = driver_values[0] if driver_values else None
+        version = None
+        description = None
+        if identity:
+            parts = identity.split(":")
+            if len(parts) >= 5:
+                description, version = parts[-3], parts[-2]
+        installed_driver = {
+            "inf_path": inf_paths[0] if inf_paths else None,
+            "identity": identity,
+            "description": description,
+            "version": version,
+        }
+
+    manufacturer = (node.findtext("ManufacturerName")
+                    or next(iter(_property_values(node, "DEVPKEY_Device_Manufacturer")), None))
+    problem_status = node.findtext("ProblemStatus")
+    if not problem_status:
+        problem_values = _property_values(node, "DEVPKEY_Device_ProblemStatus")
+        problem_status = problem_values[0] if problem_values else None
+    return {
+        "name": node.findtext("DeviceDescription") or node.findtext("./Properties/Property[@Key='DEVPKEY_Device_DeviceDesc']/Value"),
+        "device_class": node.findtext("ClassName"),
+        "status": node.findtext("Status") or "Problem",
+        "config_manager_error_code": code,
+        "problem_status": problem_status,
+        "instance_id": instance_id,
+        "hardware_ids": hardware_ids,
+        "manufacturer": manufacturer,
+        "installed_driver": installed_driver,
+        "matching_drivers": matching_drivers,
+    }
 
 
 def _powershell_fallback():
@@ -227,6 +253,75 @@ def get_device_health():
         "summary": {"device_count": len(normalized), "error_count": len(normalized)},
         "errors": errors,
     }
+
+
+
+# ---- Driver Health Intelligence: full read-only inventory (healthy devices too) ----
+INVENTORY_TIMEOUT_SECONDS = 30
+
+
+def _installed_driver_entry(node):
+    """The matching driver PnPUtil marks as installed for this device, if any."""
+    for driver in node.findall("./MatchingDrivers/DriverName"):
+        if "installed" in str(driver.findtext("Status") or "").casefold():
+            return {"inf_name": driver.get("DriverName"), "signer": driver.findtext("SignerName"),
+                    "provider": driver.findtext("ProviderName"), "version": driver.findtext("DriverVersion")}
+    return None
+
+
+def parse_pnputil_inventory(output):
+    """Every present device in PnPUtil's XML, healthy ones included. Read-only.
+
+    ``config_manager_error_code`` is the reported problem code (0 when Windows
+    reports none). ``pnputil_status`` is PnPUtil's own status word
+    (Started, Stopped, Problem, Disabled, ...).
+    """
+    root = ET.fromstring(output)
+    devices = []
+    for node in root.findall("Device"):
+        code = _node_problem_code(node)
+        record = _device_record(node, code if code is not None else 0)
+        record.update({
+            "pnputil_status": node.findtext("Status"),
+            "driver_name": node.findtext("DriverName"),
+            "installed_driver_package": _installed_driver_entry(node),
+            "has_error": code not in (None, 0),
+        })
+        devices.append(record)
+    return devices
+
+
+def get_device_inventory():
+    """Read-only inventory of every connected device (one PnPUtil call, no properties)."""
+    from datetime import datetime
+    errors = []
+    try:
+        is_windows = platform.system().lower() == "windows"
+    except Exception as error:
+        is_windows = False
+        errors.append(f"Could not determine platform: {type(error).__name__}: {error}")
+    result = {"read_only": True, "devices": [], "summary": {"device_count": 0}, "errors": errors,
+              "collected_at": datetime.now().astimezone().isoformat(timespec="seconds")}
+    if not is_windows:
+        errors.append("The device inventory is supported only on Windows.")
+        return result
+    try:
+        completed = subprocess.run(
+            ["pnputil.exe", "/enum-devices", "/connected", "/deviceids", "/drivers", "/format", "xml"],
+            capture_output=True, text=True, errors="replace", timeout=INVENTORY_TIMEOUT_SECONDS,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+        output = (completed.stdout or "").strip().lstrip("\ufeff")
+        if completed.returncode != 0 or not (output.startswith("<?xml") or output.startswith("<PnpUtil")):
+            errors.append("PnPUtil device inventory is unavailable: "
+                          + (completed.stderr or output or "no XML output").strip()[:250])
+            return result
+        result["devices"] = parse_pnputil_inventory(output)
+    except (OSError, subprocess.TimeoutExpired, ET.ParseError, ValueError) as error:
+        errors.append(f"PnPUtil device inventory failed: {type(error).__name__}: {str(error)[:250]}")
+        return result
+    result["summary"] = {"device_count": len(result["devices"])}
+    return result
 
 
 get_windows_device_health = get_device_health
