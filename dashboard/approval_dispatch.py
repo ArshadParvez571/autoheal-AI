@@ -53,6 +53,10 @@ def dispatch_approved_repair(decision, system_data, approval, subsystem):
     """Dispatch one approved proposal through existing healing modules only."""
     decision = decision if isinstance(decision, dict) else {}
     action = decision.get("selected_action")
+    # Backup read-only block before any healing module is reached.
+    from healing import read_only
+    if read_only.read_only_enabled():
+        return read_only.blocked_result(action)
     if decision.get("requires_ai_decision") is True and decision.get("ai_evaluated_service_start") is not True:
         # A Python-built candidate that still needs a validated AI decision.
         return {"status": "blocked", "action": action, "execution_attempted": False,

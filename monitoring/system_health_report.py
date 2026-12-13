@@ -8,6 +8,7 @@ from datetime import datetime
 import psutil
 
 from config import CPU_THRESHOLD, DISK_THRESHOLD, RAM_THRESHOLD
+from monitoring.system_drive import system_drive_root
 from monitoring.network_monitor import check_network
 from monitoring.os_monitoring import get_os_info
 from monitoring.os_services import get_windows_services_status
@@ -30,7 +31,7 @@ def _collect_resources():
     return {
         "cpu": psutil.cpu_percent(interval=0),
         "ram": psutil.virtual_memory().percent,
-        "disk": psutil.disk_usage("C:\\").percent,
+        "disk": psutil.disk_usage(system_drive_root()).percent,
     }
 
 

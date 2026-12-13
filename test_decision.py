@@ -27,7 +27,7 @@ class DecisionRequestTests(unittest.TestCase):
         fake_client.chat.completions.create.return_value = response
 
         with patch.object(agent_controller, "client", fake_client):
-            result = agent_controller.decide_healing_action(
+            [result] = agent_controller.decide_healing_actions(
                 {"issues": []}, []
             )
 

@@ -209,7 +209,7 @@ _NO_STORE_DRIVER_REASON = (
     "No repair is possible inside AutoHeal: Windows has no driver installed for this device (code 28) and "
     "its driver store holds no matching driver package, so reinstalling or rescanning cannot fix it. "
     "AutoHeal never downloads or installs drivers. Install the driver from your PC maker (for example "
-    "the chipset driver package in Lenovo Vantage or on your model's support page), then scan again.")
+    "the chipset driver package in the maker's support app or on your model's support page), then scan again.")
 
 
 def _ai_gated_candidate(finding, record):

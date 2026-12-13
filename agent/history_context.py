@@ -60,7 +60,11 @@ def load_records(path=None):
             data = json.load(handle)
     except (OSError, ValueError):
         return []
-    return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
+    if not isinstance(data, list):
+        return []
+    # Learn only from this PC's history (records from another PC are skipped).
+    from monitoring.target_pc import record_belongs_here
+    return [item for item in data if isinstance(item, dict) and record_belongs_here(item)]
 
 
 def _time(record):

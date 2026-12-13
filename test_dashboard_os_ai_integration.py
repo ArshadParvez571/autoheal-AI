@@ -42,12 +42,14 @@ class DashboardOSAIIntegrationTests(unittest.TestCase):
         tree = ast.parse(source_path.read_text(encoding="utf-8"), filename=str(source_path))
         render = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
                       and node.name == "render_os_finding")
+        # The button is drawn through action_button(container, label, ...) so read-only
+        # mode can disable it; the label is its second argument.
         approval_button = next(node for node in ast.walk(render)
                                if isinstance(node, ast.Call)
-                               and isinstance(node.func, ast.Attribute)
-                               and node.func.attr == "button"
-                               and node.args and isinstance(node.args[0], ast.Constant)
-                               and node.args[0].value == "Approve Repair")
+                               and isinstance(node.func, ast.Name)
+                               and node.func.id == "action_button"
+                               and len(node.args) > 1 and isinstance(node.args[1], ast.Constant)
+                               and node.args[1].value == "Approve Repair")
         self.assertIsNotNone(approval_button)
         render_source = ast.get_source_segment(
             source_path.read_text(encoding="utf-8"), render

@@ -224,6 +224,26 @@ def flag_ignored_ram_options(engine_entries, decisions, option_count):
         pass
 
 
+def reusable_analysis(state, subsystem, now, max_age_seconds):
+    """Return ``state`` when "Propose repair" may reuse it instead of a new AI call.
+
+    Reuse only a recent, error-free analysis of the same subsystem that had an
+    active issue (so it really holds a decision). Staging never executes: the
+    approval step still re-measures and re-validates the decision in Python.
+    """
+    if not isinstance(state, dict) or state.get("subsystem") != subsystem:
+        return None
+    if state.get("analysis_error_traceback") or not state.get("issues") or not state.get("decisions"):
+        return None
+    analyzed_at = state.get("analyzed_at")
+    if not isinstance(analyzed_at, (int, float)) or isinstance(analyzed_at, bool):
+        return None
+    age = now - analyzed_at
+    if age < 0 or age > max_age_seconds:
+        return None
+    return state
+
+
 def analyze_subsystem(snapshot, subsystem):
     """Collect focused evidence and a validated, read-only AI assessment."""
     if subsystem not in TOOL_FOR_SUBSYSTEM:

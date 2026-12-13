@@ -867,6 +867,11 @@ def execute_network_repair_action(action, approval=None, target_network=None):
     target_network is the Wi-Fi profile bound into a reconnect_wifi approval.
     """
 
+    # Backup read-only block (execute_auto_repair already blocks first).
+    from healing import read_only
+    if read_only.read_only_enabled():
+        return read_only.blocked_result(action)
+
     if action not in NETWORK_REPAIR_ACTIONS:
         return {"status": "blocked", "reason": "Unsupported network repair action."}
 

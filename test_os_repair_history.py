@@ -42,7 +42,6 @@ class OSRepairHistoryTests(unittest.TestCase):
              patch.object(system_monitoring, "check_network", return_value=network), \
              patch.object(system_monitoring, "detect_issues", return_value=["Windows Device Issue"]), \
              patch.object(system_monitoring, "analyze_processes", return_value=[]), \
-             patch.object(system_monitoring, "diagnose_system", return_value="Device error confirmed."), \
              patch.object(system_monitoring, "run_agent", return_value=agent_result), \
              patch.object(system_monitoring, "save_system_log") as save_log:
             system_monitoring.monitor_system()

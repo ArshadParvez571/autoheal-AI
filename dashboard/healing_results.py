@@ -16,6 +16,37 @@ def _status(result):
             )
 
 
+REPAIR_STAGES = ("Repair recommended", "Awaiting approval", "Executing", "Successful",
+                 "Partially successful", "Failed", "Manual review", "Blocked: read-only mode")
+
+_SUCCESS = {"completed", "recovered", "success", "succeeded", "already_at_target", "verified"}
+_PARTIAL = {"recovered_after_failed_attempt", "improved", "partially_improved"}
+_FAILED = {"failed", "error", "rolled_back", "rollback_failed", "execution_failed",
+           "verification_failed", "no_improvement"}
+
+
+def repair_stage(result):
+    """One plain label for where a repair stands (display only; never changes a decision)."""
+    result = result or {}
+    if result.get("read_only") is True:
+        return "Blocked: read-only mode"
+    status = str(result.get("status") or result.get("outcome") or "").lower()
+    if status == "awaiting_approval":
+        return "Awaiting approval"
+    if status in {"executing", "running"}:
+        return "Executing"
+    if status in _SUCCESS:
+        return "Successful"
+    if status in _PARTIAL:
+        return "Partially successful"
+    if status in _FAILED:
+        return "Failed"
+    if status in {"proposed", "recommended"}:
+        return "Repair recommended"
+    # manual_review, blocked, denied, skipped, unknown, not verified, missing ...
+    return "Manual review"
+
+
 def _value(value):
     return "Unavailable" if value is None else value
 

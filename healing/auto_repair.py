@@ -714,6 +714,36 @@ def execute_auto_repair(
     target_device=None,
 ):
 
+    # Read-only mode: nothing may change the PC, even with a valid approval.
+    from healing import read_only
+    if read_only.read_only_enabled():
+        return read_only.blocked_result(action)
+
+    arguments = dict(action=action, system_data=system_data, auto_heal_enabled=auto_heal_enabled,
+                     target_pid=target_pid, target_process=target_process, approval=approval,
+                     target_device=target_device)
+    if approval is None and auto_heal_enabled is not True:
+        # Nothing can execute without approval; no lock is needed to say so.
+        return _execute_auto_repair_checked(**arguments)
+    # One repair at a time on this PC, across all AutoHeal windows.
+    from healing.repair_lock import busy_result, machine_repair_lock
+    with machine_repair_lock() as acquired:
+        if not acquired:
+            return busy_result(action)
+        return _execute_auto_repair_checked(**arguments)
+
+
+def _execute_auto_repair_checked(
+    action,
+    system_data,
+    auto_heal_enabled=False,
+    target_pid=None,
+    target_process=None,
+    approval=None,
+    target_device=None,
+):
+    """The repair router (called by execute_auto_repair after the read-only and lock checks)."""
+
     # A composite network sequence cannot be authorized as one action. Each
     # concrete network repair must be separately approved below.
     if action == "network_heal":

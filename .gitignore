@@ -13,3 +13,13 @@ logs/*
 Thumbs.db
 *.zip
 PROJECT_CONTEXT.md
+
+# Generated OS health dumps (contain hostname and network details)
+os_health_report*.txt
+.pytest_tmp/
+
+# Portable read-only package builds (tools/build_portable.py)
+dist/
+
+# Installer build downloads and package cache (tools/build_installer.py)
+build_cache/

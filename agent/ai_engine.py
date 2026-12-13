@@ -61,6 +61,11 @@ def record_telemetry(event):
     Callers must pass metadata only (no prompt text, replies, targets or keys).
     """
     try:
+        try:
+            from monitoring.target_pc import pc_id
+            event = {"pc_id": pc_id(), **event}
+        except Exception:
+            pass
         line = json.dumps({"timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), **event},
                           ensure_ascii=False, default=str)
         path = Path(TELEMETRY_PATH)

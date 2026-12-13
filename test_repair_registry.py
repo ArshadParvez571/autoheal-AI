@@ -291,5 +291,7 @@ def test_no_hardcoded_action_lists_remain_in_migrated_modules():
     for module in (repair_approval, approval_dispatch):
         assert '"renew_ip"' not in inspect.getsource(module), module.__name__
     assert 'NETWORK_REPAIR_ACTIONS = actions_for_domains("network")' in inspect.getsource(network_repair)
-    gate = inspect.getsource(auto_repair.execute_auto_repair)
+    # The router body lives in _execute_auto_repair_checked (execute_auto_repair adds the
+    # read-only and machine-lock checks in front of it).
+    gate = inspect.getsource(auto_repair._execute_auto_repair_checked)
     assert '"rescan_windows_device",\n' not in gate and "REPAIR_CAPABILITIES" in gate

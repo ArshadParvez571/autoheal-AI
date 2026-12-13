@@ -297,19 +297,19 @@ def test_console_unreadable_reply_is_manual():
     assert decision["reason"].startswith("Automatic repair blocked:")
 
 
-def test_single_cpu_ram_decision_unreadable_reply_is_manual_and_errors_propagate():
+def test_cpu_decision_fenced_unreadable_reply_is_manual_and_errors_propagate():
     with patch.object(agent_controller, "client", fake_client("```json\nnot json\n```")):
-        decision = agent_controller.decide_healing_action({"cpu": 90}, [])
+        [decision] = agent_controller.decide_healing_actions({"cpu": 90}, [])
     assert decision["selected_action"] == "manual_review"
     with patch.object(agent_controller, "client", fake_client(error=ConnectionError())), \
          pytest.raises(ConnectionError):
-        agent_controller.decide_healing_action({"cpu": 90}, [])
+        agent_controller.decide_healing_actions({"cpu": 90}, [])
 
 
-def test_single_decision_still_goes_through_validate_decision():
+def test_single_object_reply_still_goes_through_validate_decision():
     reply = '{"issue": "High CPU Usage", "selected_action": "run_powershell", "reason": "x"}'
     with patch.object(agent_controller, "client", fake_client(reply)):
-        decision = agent_controller.decide_healing_action({"cpu": 90}, [])
+        [decision] = agent_controller.decide_healing_actions({"cpu": 90}, [])
     assert decision["selected_action"] == "manual_review"
     assert "unsupported" in decision["reason"].lower()
 

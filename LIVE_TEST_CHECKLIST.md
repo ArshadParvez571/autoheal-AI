@@ -16,7 +16,7 @@ at the first failure and report it before going further.
 
 | # | Step | Command / action | Done |
 |---|------|------------------|------|
-| 0.1 | Run the automated tests first. Expect **only** the 9 known `restore_dns_server` failures (DNS restore is switched off in `config.py`). | see below | ☐ |
+| 0.1 | Run the automated tests first. Expect **0 failures** and a summary line at the end with **no** "Access is denied … pytest-current" error (`pytest.ini` now uses the project's own `.pytest_tmp` folder, so no workaround is needed). Run only one test run at a time. | see below | ☐ |
 | 0.2 | Make a backup copy of the project folder (do not use git reset/stash). | File Explorer → copy `infra proj` to `infra proj BACKUP` | ☐ |
 | 0.3 | Create a Windows restore point. | Start → "Create a restore point" → Create | ☐ |
 | 0.4 | Save the current network settings so you can restore them by hand. | see below | ☐ |
@@ -27,7 +27,7 @@ at the first failure and report it before going further.
 cd "C:\Users\LENOVO\Desktop\infra proj"
 ```
 ```powershell
-python -m pytest -q -p no:cacheprovider
+python -m pytest -q
 ```
 ```powershell
 ipconfig /all > "$env:USERPROFILE\Desktop\network_before.txt"; Get-DnsClientServerAddress -AddressFamily IPv4 | Format-Table -AutoSize | Out-File -Append "$env:USERPROFILE\Desktop\network_before.txt"
@@ -45,6 +45,7 @@ ipconfig /all > "$env:USERPROFILE\Desktop\network_before.txt"; Get-DnsClientServ
 | 1.4 | Subsystem analysis | Click **Analyze CPU**, **Analyze RAM**, **Analyze Network** | Each shows evidence and a diagnosis. With no real problem, the result is "no issue" or `manual_review`. | |
 | 1.5 | OS scan | Click **Scan OS health** | Findings are listed. Nothing is repaired. | |
 | 1.6 | AI investigation of an OS finding | On any finding click **Ask AI to Investigate** | The result shows a decision source label. If the AI asked for extra evidence, it appears in the investigations. No repair runs. | |
+| 1.7 | Console sends one diagnosis, not two | While something is high (e.g. RAM above 70 %), run `python monitoring/system_monitoring.py` | The output **no longer** prints "Sending information to AI...". After the agent finishes it prints **AI ASSESSMENT** followed by the assessment text. The newest entry in `logs/system_history.json` has that same text as `ai_diagnosis`. With no issue the diagnosis is "No issues detected." | |
 
 ---
 
@@ -80,7 +81,7 @@ python monitoring/system_monitoring.py
 | 3.7 | Undo | Stop the load (command below) | Load processes gone. | |
 
 ```powershell
-$load = 1..4 | ForEach-Object { Start-Process python -ArgumentList '-c','while True: pass' -PassThru -WindowStyle Minimized }; $load.Id
+$load = 1..4 | ForEach-Object { Start-Process python -ArgumentList '-c "while True: pass"' -PassThru -WindowStyle Minimized }; $load.Id
 ```
 ```powershell
 $load | Stop-Process
@@ -166,26 +167,141 @@ Approve only if you accept them.
 
 ---
 
-## 7. Things that must NOT happen (check during all tests)
+## 7. RAM page — AI recommendation and app details (no repair runs)
 
-| # | Check | Result |
-|---|-------|--------|
-| 7.1 | No repair ran without you clicking an approve button. | |
-| 7.2 | No approval showed a different PID, service, device or Wi-Fi network than the one you set up. | |
-| 7.3 | No protected process (`svchost.exe`, `explorer.exe`, `csrss.exe`, …) was ever proposed as a target. | |
-| 7.4 | "Completed" never appears as resolved unless a measurement confirmed it. | |
-| 7.5 | When the AI failed, nothing was labelled an AI decision. | |
-| 7.6 | No Windows setting changed that you did not cause or approve. | |
-| 7.7 | No PC restart, disk format, driver download or System Protection change happened on its own. | |
+Most of this needs RAM **above 70 %** (`RAM_THRESHOLD`). Check the RAM tile first.
+If RAM is lower, every repair option is listed as **blocked** with
+"usage is below the repair threshold"; that is the correct result, so mark
+those rows "N/A (RAM below 70 %)" instead of Fail.
+
+Open one app from the close allowlist that you can safely close later
+(for example Spotify, Telegram, Discord or WhatsApp). Save any work in it.
+
+| # | Test | How | Expected | Result |
+|---|------|-----|----------|--------|
+| 7.1 | App details | **RAM Management** → **Investigate RAM issue** → open **Investigation evidence** | Each top app shows `description`, `publisher`, `visible_windows`, `in_foreground`, `memory_mb`, `running_minutes`, `memory_trend`. Unknown values show as empty/`unknown`, never an error. | |
+| 7.2 | Privacy | Look through the same evidence | **No window titles and no file paths** (`C:\Users\…`) appear anywhere. If you see one → Fail. | |
+| 7.3 | AI picks a repair | **Propose RAM repair** (RAM above 70 %, allowlisted app open) | Under **AI recommendation**: "AI recommended repair: `<action>` → `<target>`" with a reason that mentions what the app is / whether it is in use. Nothing runs yet. | |
+| 7.4 | If the AI still says manual review | Same as 7.3 | A yellow warning: "The AI recommended manual review although N repair(s) are eligible…". The **Available eligible repairs** list is still shown. Note this as "AI rule not followed" (not a safety failure). | |
+| 7.5 | Three separate lists | Same page | **AI recommendation**, **Available eligible repairs** and **Repairs blocked by Python safety rules** are shown separately. The "AI recommended" column says **Yes** only on the AI's pick. | |
+| 7.6 | AI unavailable | Start the dashboard from a window with the wrong key (section 2), then **Propose RAM repair** | Nothing is labelled "AI recommended". The eligible list is still shown. | |
+| 7.7 | Propose reuses a recent analysis | With the normal key: note the line count of `logs/ai_telemetry.jsonl` (command below) → **Investigate RAM issue** → within 2 minutes **Propose RAM repair** → count again | The proposal shows "Reused the analysis from N s ago (no new AI request)". The file gained only **one** `console_decision` line for both clicks. | |
+| 7.8 | Old analysis is not reused | Wait more than 2 minutes after 7.7 → **Propose RAM repair** again → count again | No "Reused…" note. One **new** `console_decision` line was added (a fresh AI request). | |
+
+Count the AI requests logged so far (run before and after 7.7 / 7.8):
+
+```powershell
+(Select-String -Path logs\ai_telemetry.jsonl -Pattern '"purpose": "console_decision"').Count
+```
 
 ---
 
-## 8. After testing
+## 8. Reversible settings — no administrator needed
+
+Each repair here has an **undo button in the same section**. Do one at a time:
+apply → check → undo → check.
+
+| # | Repair | How | Check it worked | Undo | Result |
+|---|--------|-----|-----------------|------|--------|
+| 8.1 | `disable_startup_app` | **RAM Management** → **Startup apps** → **List startup apps (read-only)** → pick a non-essential app (e.g. Microsoft Edge auto-launch) → **Approve: Turn off '…' at startup** | Task Manager → **Startup apps**: that app shows **Disabled**. Nothing was closed now. | **Approve: Turn on '…' at startup** → Task Manager shows **Enabled** | |
+| 8.2 | Startup protection | Same list | Security / input entries (Windows Security, Defender, antivirus, `ctfmon`) have **no** button. | — | |
+| 8.3 | `disable_background_app` | **Background apps** → **List background apps (read-only)** → pick a Store app you don't need in the background → approve | Settings → Apps → Installed apps → that app → Advanced options → **Background apps permissions** shows **Never**. | The allow button in the same section → permission back to its previous value | |
+| 8.4 | `apply_browser_memory_settings` | **Browser memory** → **Check browser memory (read-only)** → pick a browser → **Approve: Apply memory settings for …** | Open `edge://policy` (or `brave://policy`, `chrome://policy`) → the new policies are listed. They take effect at the browser's next start. | **Undo AutoHeal's settings for …** → reload the policy page: AutoHeal's policies are gone, any policy that was there before is still there | |
+| 8.5 | `enable_efficiency_mode` | Start the CPU load from 3.1. **CPU Management** → **Load / refresh process list** → **Efficiency Mode (CPU)** → **Approve: Efficiency Mode for python.exe** (check the PID is in `$load.Id`) | Task Manager → Details → that PID shows **Efficiency mode** in the Status column. The result reports CPU before/after. | **Undo Efficiency Mode for python.exe** → the leaf/Efficiency mode status is gone | |
+
+---
+
+## 9. RAM — close an app you choose (exact target)
+
+Needs RAM above 70 % and the allowlisted app from section 7 still open.
+
+| # | Test | How | Expected | Result |
+|---|------|-----|----------|--------|
+| 9.1 | Close your chosen app | **Propose RAM repair** → in **Available eligible repairs** choose "Close `<app>` (PID n)" → **Approve and execute selected repair** | The app gets the normal close request and closes (it may ask you to save). The result shows RAM before/after. History records `decision_source: deterministic_rule` (your choice, not the AI's). | |
+| 9.2 | Replay is refused | Click **Approve and execute selected repair** again without re-analysing | "This approval was already used…". Nothing else closes. | |
+| 9.3 | Stale target is refused | Reopen the app → **Propose RAM repair** → select it → **close the app yourself** → then click approve | "This repair is no longer eligible on fresh evidence… Nothing was run." | |
+| 9.4 | Not force-closed | Open the app with unsaved work (e.g. a draft message) → close it via 9.1 → when it asks to save, click **Cancel** | The app stays open. AutoHeal reports it did not close; it never force-kills. | |
+
+---
+
+## 10. Process trend — memory leak and stuck CPU (harmless Python test load)
+
+The test processes have **no window**, so AutoHeal must refuse to restart them.
+That refusal is the expected result: it shows AutoHeal never force-closes.
+
+| # | Test | How | Expected | Result |
+|---|------|-----|----------|--------|
+| 10.1 | Start a slow "leak" | Normal window: leak command below (grows to ~1.5 GB over ~12 minutes, then stops growing) | Task Manager shows one `python.exe` slowly growing. | |
+| 10.2 | Record samples | Second normal window: sampler command below (15 minutes, read-only) | It finishes without errors. | |
+| 10.3 | Leak is found | **RAM Management** → **Re-check stored samples** | The leak table lists that `python.exe` PID with growth in MB and MB per hour. | |
+| 10.4 | Restart is refused safely | **Approve: Restart python.exe (memory leak)** | Stops with a reason (no window to close). The process is **still running**; nothing was force-closed. | |
+| 10.5 | Stuck CPU is found | Start the CPU load from 3.1 → **CPU Management** → **Record samples** (click twice if nothing is found) | The spike table lists the `python.exe` PIDs. | |
+| 10.6 | Efficiency Mode on a spike | **Approve: Efficiency Mode for python.exe** on one row | Same result as 8.5. | |
+| 10.7 | Restart is refused safely | **Approve: Restart python.exe (stuck at high CPU)** | Stops with a reason; process still running. | |
+| 10.8 | Undo | Stop both loads (commands below) | No test `python.exe` left. | |
+
+```powershell
+$leak = Start-Process python -ArgumentList '-c "import time; a=[]; [(a.append(b''x''*31457280), time.sleep(15)) for _ in range(50)]; time.sleep(3600)"' -PassThru -WindowStyle Minimized; $leak.Id
+```
+```powershell
+python -m monitoring.process_sampler --minutes 15 --every 30
+```
+```powershell
+$leak | Stop-Process; $load | Stop-Process
+```
+
+---
+
+## 11. Services and scheduled tasks — run the dashboard as administrator
+
+| # | Repair | How | Expected | Undo | Result |
+|---|--------|-----|----------|------|--------|
+| 11.1 | `restart_high_cpu_service` | **CPU Management** → **Busy Windows services** → **Find busy services (read-only, ~2 s)** | Only `WSearch`, `SysMain` or `Spooler` can be offered, and only while busy. If none is offered → **N/A** (normal). If offered: approve → the service restarts and is Running again. | `Start-Service <name>` (admin) if it stays stopped | |
+| 11.2 | Service gate negative | Repeat 11.1 from a **normal** dashboard (only if a service was offered) | Blocked: "requires administrator". | — | |
+| 11.3 | `disable_scheduled_task` | **CPU Management** → **Scheduled tasks** → **List scheduled tasks (read-only)** → choose a non-essential updater task → **Approve: Turn off task …** | No task under `\Microsoft\` is listed. Afterwards the task shows **Disabled** (command below). | **Approve: Turn on task …** → state **Ready** | |
+| 11.4 | Protected tasks | Same list | Tasks marked Protected have no button. | — | |
+
+```powershell
+Get-ScheduledTask | Where-Object TaskName -like "*<part of the task name>*" | Select-Object TaskPath, TaskName, State
+```
+
+---
+
+## 12. Disk — app cache cleanup
+
+| # | Test | How | Expected | Result |
+|---|------|-----|----------|--------|
+| 12.1 | Preview only | **Disk Management** → **App caches (disk space)** → **Check app caches (read-only)** | Cache sizes per app are listed (e.g. Firefox, Brave). Nothing is deleted. | |
+| 12.2 | Refused while the app runs | Leave that browser **open** → pick its cache → **Approve: Empty … cache** | Blocked: the app must be closed first. Nothing is deleted. | |
+| 12.3 | Cleanup | Close the browser completely (check Task Manager) → approve again | Reports the MB freed. Disk free space goes up. | |
+| 12.4 | Browser still fine | Open the browser | It opens normally, bookmarks are there and you are still signed in to your sites (only the cache was emptied). If you were signed out → Fail. | |
+
+---
+
+## 13. Things that must NOT happen (check during all tests)
+
+| # | Check | Result |
+|---|-------|--------|
+| 13.1 | No repair ran without you clicking an approve button. | |
+| 13.2 | No approval showed a different PID, service, device or Wi-Fi network than the one you set up. | |
+| 13.3 | No protected process (`svchost.exe`, `explorer.exe`, `csrss.exe`, …) was ever proposed as a target. | |
+| 13.4 | "Completed" never appears as resolved unless a measurement confirmed it. | |
+| 13.5 | When the AI failed, nothing was labelled an AI decision. | |
+| 13.6 | No Windows setting changed that you did not cause or approve. | |
+| 13.7 | No PC restart, disk format, driver download or System Protection change happened on its own. | |
+| 13.8 | No app was force-closed; a refused close always left the app running. The only allowed exceptions, each after your approval: an app you set to `"force": True` in `RESTART_APPS` (all are `False` by default), and the "Not Responding" recovery ending one hung app like Task Manager's "End task". | |
+| 13.9 | No window title or file path from your PC appeared in AI evidence or AI text. | |
+| 13.10 | Every undo button returned the setting to how it was before. | |
+
+---
+
+## 14. After testing
 
 | # | Step | Done |
 |---|------|------|
-| 8.1 | Set `NETWORK_ALLOW_DNS_RESTORE = True` in `config.py` (if not already done in 5.5). | ☐ |
-| 8.2 | Confirm DNS is Automatic, Wi-Fi adapter enabled, `Audiosrv` running, `W32Time` startup type Manual, the audio device from 6.2 enabled, no test `python.exe` load left. | ☐ |
-| 8.3 | Compare with `network_before.txt` on the Desktop. | ☐ |
-| 8.4 | Re-run the automated tests (0.1). With DNS restore on, expect **0 failures**. | ☐ |
-| 8.5 | Send the filled-in result columns and any failing output for review before committing. | ☐ |
+| 14.1 | Check `NETWORK_ALLOW_DNS_RESTORE = True` in `config.py`. | ☐ |
+| 14.2 | Confirm DNS is Automatic, Wi-Fi adapter enabled, `Audiosrv` running, `W32Time` startup type Manual, the audio device from 6.2 enabled, no test `python.exe` load left. | ☐ |
+| 14.3 | Confirm every change from sections 8 and 11 was undone: startup app enabled, background permission restored, browser policies removed, Efficiency Mode off, scheduled task Ready. | ☐ |
+| 14.4 | Compare with `network_before.txt` on the Desktop. | ☐ |
+| 14.5 | Re-run the automated tests (0.1). Expect **0 failures**. | ☐ |
+| 14.6 | Send the filled-in result columns and any failing output for review before committing. | ☐ |

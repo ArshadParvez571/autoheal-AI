@@ -152,6 +152,13 @@ def save_system_log(
         "ai_diagnosis": diagnosis,
         "repair_results": projected_repairs
     }
+    # Which PC this record belongs to (history is never mixed between PCs).
+    try:
+        from monitoring.target_pc import pc_id, pc_name
+        log_entry["pc_name"] = pc_name()
+        log_entry["pc_id"] = pc_id()
+    except Exception:
+        pass
 
     # Optional: full agent decision, investigations and repair evidence
     if agent_details:

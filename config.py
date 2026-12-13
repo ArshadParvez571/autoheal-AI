@@ -218,6 +218,22 @@ INEFFECTIVE_REPAIR_MAX_SUCCESS_RATE = 0.25
 # safety rule above always sees its full window.
 HISTORY_RETENTION_DAYS = 90
 HISTORY_MAX_RECORDS = 1000
+
+# Dashboard: "Propose repair" reuses the AI decision from "Analyze" for the same
+# subsystem if it is at most this many seconds old, instead of asking the AI again.
+# Approval still re-measures and re-validates in Python before anything runs.
+ANALYSIS_REUSE_SECONDS = 120
+
+# Read-only mode: monitor, diagnose and suggest, but never change the PC (no
+# repairs, setting changes, cleanups or undos). Also switched on by the
+# AUTOHEAL_READ_ONLY=1 environment variable or a READ_ONLY file in the project
+# folder (added by the portable package). See healing/read_only.py.
+READ_ONLY_MODE = False
+
+# Which build this is: "development" (this project folder), or "read-only" /
+# "healing" in a package made by tools/build_portable.py. Only used for labels;
+# read-only blocking and all safety checks do not depend on it.
+APP_EDITION = "development"
 # ---- Not Responding apps (monitoring/not_responding.py) ----
 # Seconds to wait for a Not Responding app to close after the normal close request.
 NOT_RESPONDING_CLOSE_WAIT_SECONDS = 10

@@ -13,13 +13,18 @@ from datetime import datetime
 
 import psutil
 import streamlit as st
+import config
+from agent import ai_key
+from healing.read_only import read_only_enabled
 from dashboard.analysis import (
     analyze_general as build_general_analysis,
     analyze_subsystem as build_subsystem_analysis,
     agent_investigation_envelope,
     investigate,
 )
-from dashboard.healing_results import render_cpu_result, render_ram_result, render_network_result
+from dashboard.healing_results import render_cpu_result, render_ram_result, render_network_result, repair_stage
+from monitoring.target_pc import (AVAILABILITY_LABELS, admin_start_hint, network_adapter_summary,
+                                  record_belongs_here, repair_availability, target_pc_identity)
 from dashboard.healing_history import build_healing_history_explanation
 from dashboard.presentation import investigation_status
 from dashboard.os_repairs import (
@@ -170,7 +175,8 @@ def read_history():
     try:
         with open(LOG_FILE, "r", encoding="utf-8") as handle:
             data = json.load(handle)
-        return data if isinstance(data, list) else []
+        # Only this PC's history (records written on another PC are left out).
+        return [item for item in data if record_belongs_here(item)] if isinstance(data, list) else []
     except (OSError, json.JSONDecodeError):
         return []
 
@@ -304,6 +310,7 @@ def run_dashboard_system_scan():
 def analyze(subsystem):
     snapshot = collect_snapshot()
     state = build_subsystem_analysis(snapshot, subsystem)
+    state["analyzed_at"] = time.time()
     st.session_state.analysis = state
     return state
 
@@ -313,6 +320,18 @@ def analyze_general():
     state = build_general_analysis(snapshot)
     st.session_state.analysis = state
     return state
+
+
+READ_ONLY_BUTTON_HELP = "Read-only mode: suggestions only, nothing will be changed on this PC."
+
+
+def action_button(container, label, **kwargs):
+    """A button that changes the PC. In read-only mode it is drawn disabled and
+    never reports a click (the backend blocks the repair as well)."""
+    if read_only_enabled():
+        container.button(label, **{**kwargs, "disabled": True, "help": READ_ONLY_BUTTON_HELP})
+        return False
+    return container.button(label, **kwargs)
 
 
 def metric(label, value, help_text=None):
@@ -484,7 +503,7 @@ def render_ram_repair_options(result):
         choice = st.selectbox("Select one exact repair", list(by_label), key="ram_option_choice")
         st.warning("Approving closes (or closes and reopens) the selected app with a normal close "
                    "request. Save your work in that app first.")
-        if st.button("Approve and execute selected repair", key="ram_option_approve", type="primary"):
+        if action_button(st, "Approve and execute selected repair", key="ram_option_approve", type="primary"):
             with st.spinner("Re-checking fresh evidence and running the approved repair…"):
                 st.session_state.ram_option_result = run_ram_repair_option(
                     by_label[choice], options.get("checked_at"))
@@ -817,7 +836,7 @@ def render_os_finding(issue, proposal=None, *, render_id=None):
                     approve_key, reject_key = os_repair_button_keys(
                         issue, proposal, render_id=render_id
                     )
-                    if approve_col.button("Approve & Repair", key=approve_key, type="primary"):
+                    if action_button(approve_col, "Approve & Repair", key=approve_key, type="primary"):
                         from dashboard.approval_dispatch import new_attempt_token
                         st.session_state.pending_heal = {
                             "subsystem": "OS", "snapshot": st.session_state.snapshot,
@@ -1001,7 +1020,7 @@ def render_os_finding(issue, proposal=None, *, render_id=None):
                                 + ". Closing the session invalidates it."
                             )
                         binding_id = matching_pending.get("binding", {}).get("binding_id")
-                        if st.button("Execute Approved Repair", key=f"execute_os_ai_{render_identity}", type="primary"):
+                        if action_button(st, "Execute Approved Repair", key=f"execute_os_ai_{render_identity}", type="primary"):
                             if not _REPAIR_LOCK.acquire(blocking=False):
                                 st.warning("Another repair is in progress. Wait for it to finish.")
                             else:
@@ -1078,7 +1097,7 @@ def render_os_finding(issue, proposal=None, *, render_id=None):
                             st.info("The previous approval was not run (" + str(renewable_approval.get("status"))
                                     + (": " + str(previous.get("reason")) if previous.get("reason") else "")
                                     + "). You can approve again; a new approval repeats every check.")
-                        if st.button("Approve Repair", key=f"approve_os_ai_{render_identity}", type="primary"):
+                        if action_button(st, "Approve Repair", key=f"approve_os_ai_{render_identity}", type="primary"):
                             try:
                                 # Approval always starts from a fresh read-only scan and fresh tool evidence.
                                 from agent.agent_controller import _os_finding_id as agent_os_finding_id
@@ -1367,7 +1386,15 @@ def render_os_finding(issue, proposal=None, *, render_id=None):
 
 def stage_heal(subsystem):
     """Analyze and stage a validated proposal; execution requires explicit approval."""
-    result = analyze(subsystem)
+    from config import ANALYSIS_REUSE_SECONDS
+    from dashboard.analysis import reusable_analysis
+    # Reuse a recent "Analyze" result instead of asking the AI the same question again.
+    now = time.time()
+    result = reusable_analysis(st.session_state.get("analysis"), subsystem, now,
+                               ANALYSIS_REUSE_SECONDS)
+    reused_age = None if result is None else round(now - result["analyzed_at"])
+    if result is None:
+        result = analyze(subsystem)
     snapshot = result["snapshot"]
     decisions = result.get("decisions") or []
     # A subsystem-scoped button can only dispatch a decision relevant to that subsystem.
@@ -1391,6 +1418,7 @@ def stage_heal(subsystem):
                                      "decision_error": result.get("analysis_error_traceback"),
                                      "approval_request": request,
                                      "proposal_id": proposal_id,
+                                     "reused_analysis_age": reused_age,
                                      "attempt_token": new_attempt_token()}
 
 
@@ -2002,7 +2030,7 @@ def render_not_responding_section(subsystem):
             st.caption(f"Exact target: {name} (PID {pid}). Evidence: Windows reports "
                        f"{app.get('hung_windows', 1)} window(s) not responding on two checks.")
             last = results.get(pid) or {}
-            if st.button(f"Approve: Close {name}", key=f"nr_close_{subsystem}_{pid}", type="primary"):
+            if action_button(st, f"Approve: Close {name}", key=f"nr_close_{subsystem}_{pid}", type="primary"):
                 with st.spinner(f"Asking {name} to close (waiting up to "
                                 f"{NOT_RESPONDING_CLOSE_WAIT_SECONDS} s)…"):
                     last = results[pid] = run_not_responding_repair(
@@ -2011,7 +2039,7 @@ def render_not_responding_section(subsystem):
             if last.get("force_end_available") and NOT_RESPONDING_ALLOW_FORCE_END:
                 st.warning(f"{name} is still not responding. Ending it works like Task Manager's "
                            "'End task': any unsaved work in it will be lost.")
-                if st.button(f"Approve: End {name} (unsaved work is lost)",
+                if action_button(st, f"Approve: End {name} (unsaved work is lost)",
                              key=f"nr_end_{subsystem}_{pid}"):
                     with st.spinner(f"Ending {name}…"):
                         last = results[pid] = run_not_responding_repair(
@@ -2058,7 +2086,7 @@ def render_efficiency_mode_section():
         with st.container(border=True):
             st.markdown(f"**{name}** · PID {pid} · {row['cpu']}% CPU in the last sample")
             on_col, off_col = st.columns(2)
-            if on_col.button(f"Approve: Efficiency Mode for {name}", key=f"eco_on_{pid}", type="primary"):
+            if action_button(on_col, f"Approve: Efficiency Mode for {name}", key=f"eco_on_{pid}", type="primary"):
                 with st.spinner(f"Turning on Efficiency Mode for {name} and measuring CPU…"):
                     system_cpu = psutil.cpu_percent(interval=0.5)
                     results[pid] = run_exact_target_repair(
@@ -2067,7 +2095,7 @@ def render_efficiency_mode_section():
                         diagnosis="Efficiency Mode chosen by the user from the measured process list (no AI decision)",
                         log_key="efficiency_mode_repair", pid=pid, process=name,
                         system_data={"cpu": system_cpu})
-            if off_col.button(f"Undo Efficiency Mode for {name}", key=f"eco_off_{pid}"):
+            if action_button(off_col, f"Undo Efficiency Mode for {name}", key=f"eco_off_{pid}"):
                 results[pid] = run_exact_target_repair(
                     "disable_efficiency_mode", f"eco_off:{sample_time}:{pid}",
                     issue="High CPU Usage", subsystem="CPU",
@@ -2111,7 +2139,7 @@ def render_service_cpu_section():
         if not row["restartable"]:
             continue
         name = row["service_name"]
-        if st.button(f"Approve: Restart service {name}", key=f"svc_restart_{name}", type="primary"):
+        if action_button(st, f"Approve: Restart service {name}", key=f"svc_restart_{name}", type="primary"):
             with st.spinner(f"Restarting {name} and measuring CPU again…"):
                 results[name] = run_exact_target_repair(
                     "restart_high_cpu_service",
@@ -2172,7 +2200,7 @@ def render_startup_apps_section(subsystem):
         action = "disable_startup_app" if entry.get("enabled") else "enable_startup_app"
         label = (f"Approve: Turn off '{name}' at startup" if entry.get("enabled")
                  else f"Approve: Turn on '{name}' at startup")
-        if st.button(label, key=f"startup_{subsystem}_{action}_{entry_id}"):
+        if action_button(st, label, key=f"startup_{subsystem}_{action}_{entry_id}"):
             results[entry_id] = run_exact_target_repair(
                 action, f"startup:{scan_time}:{action}:{entry_id}",
                 issue="Startup Apps", subsystem=subsystem,
@@ -2232,7 +2260,7 @@ def render_process_trend_section(subsystem):
                       for leak in leaks], width="stretch", hide_index=True)
         for leak in leaks:
             pid, name = leak["pid"], leak["name"]
-            if st.button(f"Approve: Restart {name} (memory leak)", key=f"leak_restart_{pid}", type="primary"):
+            if action_button(st, f"Approve: Restart {name} (memory leak)", key=f"leak_restart_{pid}", type="primary"):
                 with st.spinner(f"Closing {name} normally, reopening it and measuring memory…"):
                     results[("leak", pid)] = run_exact_target_repair(
                         "restart_leaking_app", f"leak_restart:{token_time}:{pid}",
@@ -2254,7 +2282,7 @@ def render_process_trend_section(subsystem):
     for spike in spikes:
         pid, name = spike["pid"], spike["name"]
         eco_col, restart_col = st.columns(2)
-        if eco_col.button(f"Approve: Efficiency Mode for {name}", key=f"spike_eco_{pid}"):
+        if action_button(eco_col, f"Approve: Efficiency Mode for {name}", key=f"spike_eco_{pid}"):
             with st.spinner(f"Turning on Efficiency Mode for {name} and measuring CPU…"):
                 results[("spike", pid)] = run_exact_target_repair(
                     "enable_efficiency_mode", f"spike_eco:{token_time}:{pid}",
@@ -2262,7 +2290,7 @@ def render_process_trend_section(subsystem):
                     diagnosis="Persistent CPU spike found by sampled-CPU rules (no AI decision)",
                     log_key="efficiency_mode_repair", pid=pid, process=name,
                     system_data={"cpu": psutil.cpu_percent(interval=0.5)})
-        if restart_col.button(f"Approve: Restart {name} (stuck at high CPU)", key=f"spike_restart_{pid}"):
+        if action_button(restart_col, f"Approve: Restart {name} (stuck at high CPU)", key=f"spike_restart_{pid}"):
             with st.spinner(f"Closing {name} normally, reopening it and measuring CPU…"):
                 results[("spike", pid)] = run_exact_target_repair(
                     "restart_runaway_app", f"spike_restart:{token_time}:{pid}",
@@ -2305,7 +2333,7 @@ def render_background_apps_section():
         label = (f"Approve: Turn off background activity for {picked['name']}" if picked["background_allowed"]
                  else f"Approve: Allow background activity for {picked['name']}")
         results = st.session_state.setdefault("background_results", {})
-        if st.button(label, key="bg_apply", type="primary"):
+        if action_button(st, label, key="bg_apply", type="primary"):
             results[family] = run_exact_target_repair(
                 action, f"bg:{st.session_state.get('background_scan_time')}:{action}:{family}",
                 issue="Background Apps", subsystem="RAM",
@@ -2359,7 +2387,7 @@ def render_scheduled_tasks_section():
     label = (f"Approve: Turn off task {picked['name']}" if picked["enabled"]
              else f"Approve: Turn on task {picked['name']}")
     results = st.session_state.setdefault("task_results", {})
-    if st.button(label, key="task_apply", type="primary"):
+    if action_button(st, label, key="task_apply", type="primary"):
         with st.spinner("Changing the task and reading it back…"):
             results[task_id] = run_exact_target_repair(
                 action, f"task:{st.session_state.get('task_scan_time')}:{action}:{task_id}",
@@ -2403,7 +2431,7 @@ def render_app_cache_section():
         st.warning(f"{picked['label']} is running (maybe in the background). Close it completely, "
                    "then check again.")
     results = st.session_state.setdefault("cache_results", {})
-    if st.button(f"Approve: Empty {picked['label']} cache ({picked['size_mb']} MB, disk only)",
+    if action_button(st, f"Approve: Empty {picked['label']} cache ({picked['size_mb']} MB, disk only)",
                  key="cache_apply", type="primary", disabled=running):
         with st.spinner(f"Emptying {picked['label']} cache…"):
             results[key] = run_exact_target_repair(
@@ -2454,14 +2482,14 @@ def render_browser_memory_section():
     results = st.session_state.setdefault("browser_results", {})
     apply_col, undo_col = st.columns(2)
     token_time = st.session_state.get("browser_scan_time")
-    if apply_col.button(f"Approve: Apply memory settings for {picked['label']}", key="browser_apply",
+    if action_button(apply_col, f"Approve: Apply memory settings for {picked['label']}", key="browser_apply",
                         type="primary"):
         results[key] = run_exact_target_repair(
             "apply_browser_memory_settings", f"browser_apply:{token_time}:{key}",
             issue="Browser Memory", subsystem="RAM",
             diagnosis="Browser memory settings chosen by the user (no AI decision)",
             log_key="browser_memory_repair", device=key)
-    if undo_col.button(f"Undo AutoHeal's settings for {picked['label']}", key="browser_undo"):
+    if action_button(undo_col, f"Undo AutoHeal's settings for {picked['label']}", key="browser_undo"):
         results[key] = run_exact_target_repair(
             "undo_browser_memory_settings", f"browser_undo:{token_time}:{key}",
             issue="Browser Memory", subsystem="RAM",
@@ -2517,8 +2545,86 @@ def render_resource_details(subsystem, snapshot, records):
         st.info("No saved repairs for this resource yet.")
 
 
+def render_target_pc_panel():
+    """Show exactly which PC is monitored/repaired and which repairs can work here."""
+    identity = target_pc_identity()
+    verb = "Monitoring" if identity["mode"] == "read-only" else "Monitoring and repairing"
+    admin = "yes" if identity["is_admin"] else "no"
+    st.caption(f"{verb}: **{identity['name']}** · {identity['windows']} · Windows drive "
+               f"{identity['system_drive']} · Administrator: {admin} · PC ID {identity['pc_id']}")
+    if identity["is_admin"]:
+        if identity["mode"] == "read-only":
+            st.error("**Running as Administrator** · read-only mode, so nothing will be changed on this PC.")
+        else:
+            st.error("**Running as Administrator** · AutoHeal can carry out repairs that change Windows "
+                     "services, drivers and network settings. Each repair still needs your approval and "
+                     "passes every safety check first.")
+    with st.expander("What AutoHeal can repair on this PC"):
+        snapshot_network = (st.session_state.get("snapshot") or {}).get("network") or {}
+        details = ({"adapters": snapshot_network.get("adapter_states"),
+                    "errors": snapshot_network.get("adapter_errors")}
+                   if "adapter_states" in snapshot_network else None)
+        adapters = network_adapter_summary(details)
+        if adapters["known"]:
+            st.write(f"Physical network adapters: {', '.join(adapters['physical_adapters']) or 'none found'}")
+        else:
+            st.write("Physical network adapters: not checked yet (Wi-Fi repairs are not ruled out).")
+        availability = repair_availability(is_admin=identity["is_admin"], has_wifi=adapters["has_wifi"])
+        hint = admin_start_hint(identity, availability)
+        if hint:
+            st.info(hint)
+        st.dataframe([{"Repair": action, "On this PC": AVAILABILITY_LABELS[state]}
+                      for action, state in sorted(availability.items())],
+                     width="stretch", hide_index=True)
+        st.caption("Guidance only: every repair is still re-checked, validated and needs your "
+                   "approval. Repairs that need administrator rights are left for manual review.")
+
+
+def render_ai_settings():
+    """AI status banner and this install's OpenRouter key setting (key is never shown back)."""
+    ai_on = ai_key.ai_enabled()
+    if ai_on:
+        st.caption("AI: **on** (OpenRouter). AI proposes; Python validation and your approval decide.")
+    else:
+        st.error("**AI is off** · AutoHeal's main feature needs your OpenRouter API key. Add it in "
+                 "**AI settings** below. Until then AutoHeal uses its built-in offline rules, "
+                 "labelled \"AI unavailable\".")
+    with st.expander("AI settings", expanded=not ai_on):
+        if ai_key.saved_key_present():
+            st.write("A key is saved for this AutoHeal on this PC. It is never shown again.")
+        else:
+            st.write("No key saved yet. Create one at openrouter.ai/keys, then paste it here.")
+        with st.form("ai_key_form", clear_on_submit=True):
+            new_key = st.text_input("OpenRouter API key", type="password",
+                                    help="Saved only in this AutoHeal folder's .env file on this PC.")
+            submitted = st.form_submit_button("Check and save key", type="primary")
+        if submitted:
+            with st.spinner("Checking the key with OpenRouter…"):
+                result = ai_key.check_and_save(new_key)
+            st.session_state["ai_key_result"] = result
+            if result.get("saved"):
+                st.rerun()
+        result = st.session_state.pop("ai_key_result", None)
+        if result:
+            (st.success if result["status"] == "valid" else
+             st.warning if result.get("saved") else st.error)(result["message"])
+        if ai_key.saved_key_present() and st.button("Remove saved key", key="ai_key_remove"):
+            ai_key.remove_key()
+            st.rerun()
+        st.caption("Privacy: with AI on, system measurements and process/app names are sent to "
+                   "OpenRouter. Window titles and file paths are not sent.")
+
+
 st.title("AutoHeal AI")
 st.caption("Infrastructure control center · monitoring is read-only; repairs require explicit approval")
+if read_only_enabled():
+    st.info("**Read-only mode** · AutoHeal monitors, diagnoses and suggests repairs, "
+            "but nothing will be changed on this PC. Repair buttons are disabled.")
+elif getattr(config, "APP_EDITION", "development") == "healing":
+    st.warning("**Healing mode** · AutoHeal can repair this PC, but only after you approve "
+               "each exact repair. Every repair is re-checked by the safety rules first.")
+render_target_pc_panel()
+render_ai_settings()
 if "active_dashboard_page" not in st.session_state:
     st.session_state.active_dashboard_page = "Overview"
 if st.session_state.active_dashboard_page not in {item[0] for item in DASHBOARD_PAGES}:
@@ -2836,7 +2942,7 @@ for subsystem, title in page_subsystems.get(active_page, []):
                 with st.spinner(f"Analyzing {subsystem.lower()} (read-only)…"):
                     render_analysis(analyze(subsystem))
             if c2.button(f"Propose {subsystem} repair", key=f"heal_{subsystem}"):
-                with st.spinner("Preparing a fresh, safety-validated repair decision…"):
+                with st.spinner("Preparing a safety-validated repair decision…"):
                     stage_heal(subsystem)
         active = st.session_state.get("analysis")
         active_tab = "General" if subsystem == "AI Agent" else subsystem
@@ -2850,6 +2956,9 @@ for subsystem, title in page_subsystems.get(active_page, []):
                 with st.expander("Decision error details (full traceback)"):
                     st.code(pending["decision_error"], language="text")
             proposal = pending["decisions"][0]
+            if pending.get("reused_analysis_age") is not None:
+                st.caption(f"Reused the analysis from {pending['reused_analysis_age']} s ago "
+                           "(no new AI request). Approval re-checks fresh measurements first.")
             st.markdown("**AI diagnosis**")
             st.write(pending.get("diagnosis") or proposal.get("root_cause") or "Diagnosis unavailable")
             target = proposal.get("target_process") or proposal.get("target_device") or proposal.get("target_pid") or "System"
@@ -2860,6 +2969,9 @@ for subsystem, title in page_subsystems.get(active_page, []):
                 "Proposed action": proposal.get("selected_action") or "Diagnosis only",
                 "Target": str(target), "Risk / impact": risk,
                 "Approval status": "Pending" if pending.get("approval_request") else "Unavailable",
+                "Stage": ("Awaiting approval" if pending.get("approval_request")
+                          and proposal.get("selected_action") not in {"manual_review", "no_action"}
+                          else "Manual review"),
             }], width="stretch", hide_index=True)
             action = proposal.get("selected_action")
             if subsystem == "RAM" and action in {"close_approved_brave", "close_approved_app",
@@ -2881,7 +2993,7 @@ for subsystem, title in page_subsystems.get(active_page, []):
                            "Deleted files are not moved to the Recycle Bin.")
             if pending.get("approval_request") and action not in {"manual_review", "no_action"}:
                 approve_col, reject_col = st.columns(2)
-                if approve_col.button("Approve and execute", key=f"approve_{subsystem}", type="primary"):
+                if action_button(approve_col, "Approve and execute", key=f"approve_{subsystem}", type="primary"):
                     with st.spinner("Revalidating and executing the approved action…"):
                         execute_pending()
                 if reject_col.button("Reject proposal", key=f"reject_{subsystem}"):
@@ -2898,6 +3010,7 @@ for subsystem, title in page_subsystems.get(active_page, []):
                      (not last.get("subsystem") and last.get("issue") == legacy_issue)):
             {"CPU": render_cpu_result, "RAM": render_ram_result,
              "Network": render_network_result}.get(subsystem, lambda *_: None)(st, last)
+            st.markdown(f"**Repair stage:** {repair_stage(last.get('outcome') or last)}")
             with st.expander("Execution result details"):
                 outcome = last.get("outcome") or {}
                 st.write("Status:", outcome.get("status", "Unavailable"))

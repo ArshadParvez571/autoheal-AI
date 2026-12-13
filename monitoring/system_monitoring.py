@@ -14,7 +14,7 @@ from config import TEST_MODE,AUTO_HEAL_BRAVE_ENABLED
 from detection.issue_detector import detect_issues
 from monitoring.process_analyzer import analyze_processes
 from monitoring.network_monitor import check_network
-from diagnosis.ai_diagnosis import diagnose_system
+from monitoring.system_drive import system_drive_root
 from healing.auto_repair import repair_issues
 from healing.network_reporting import print_network_healing_report
 from logs.system_logs import save_system_log
@@ -25,9 +25,26 @@ def collect_system_metrics():
     return {
         "cpu": psutil.cpu_percent(interval=1),
         "ram": psutil.virtual_memory().percent,
-        "disk": psutil.disk_usage("C:\\").percent
+        "disk": psutil.disk_usage(system_drive_root()).percent
     }
 
+
+
+def console_diagnosis(agent_result):
+    """Diagnosis text for the history log, taken from the agent's own assessment.
+
+    The agent already investigates and writes an assessment (or an offline
+    fallback message), so no separate AI diagnosis request is sent.
+    """
+    if not isinstance(agent_result, dict):
+        return "AI diagnosis unavailable: the agent returned no result."
+    assessment = agent_result.get("ai_assessment")
+    if isinstance(assessment, str) and assessment.strip():
+        return assessment.strip()
+    error = agent_result.get("error")
+    if error:
+        return f"AI diagnosis unavailable: {str(error)[:200]}"
+    return "The agent returned no assessment. Review the healing decisions below."
 
 
 def monitor_system():
@@ -35,7 +52,7 @@ def monitor_system():
     # STEP 1: Collect system information
     cpu = psutil.cpu_percent(interval=1)
     ram = psutil.virtual_memory().percent
-    disk = psutil.disk_usage("C:\\").percent
+    disk = psutil.disk_usage(system_drive_root()).percent
 
     print("\n===== AUTOHEAL AI =====")
     print("CPU Usage:", cpu, "%")
@@ -78,35 +95,8 @@ def monitor_system():
         print("\nInvestigating system issues...")
         processes = analyze_processes()
 
-        # STEP 4: AI diagnosis
-       # STEP 4: AI diagnosis
-        if TEST_MODE:
-            print("\n[TEST MODE] Skipping LLM diagnosis.")
-            diagnosis = (
-                "TEST DIAGNOSIS: High RAM usage detected. "
-                "Brave processes are contributing to memory usage."
-            )
-
-        else:
-            print("\nSending information to AI...")
-
-            try:
-                diagnosis = diagnose_system(
-                    cpu,
-                    ram,
-                    disk,
-                    issues,
-                    processes,
-                    network
-                )
-            except Exception as error:
-                diagnosis = (
-                    "AI diagnosis unavailable: "
-                    f"{type(error).__name__}: {str(error)[:200]}"
-                )
-                print("\n[WARNING]", diagnosis)
-
-        # STEP 5: Run AI agent
+        # STEP 4-5: Run AI agent. Its own assessment is the diagnosis, so no
+        # separate diagnose_system() request is sent (that was a duplicate).
         print("\n===== AUTOHEAL AGENT STARTED =====")
 
         if TEST_MODE:
@@ -151,6 +141,17 @@ def monitor_system():
                     },
                     "repair_result": None
                 }
+        if TEST_MODE:
+            diagnosis = (
+                "TEST DIAGNOSIS: High RAM usage detected. "
+                "Brave processes are contributing to memory usage."
+            )
+        else:
+            diagnosis = console_diagnosis(agent_result)
+
+        print("\n===== AI ASSESSMENT =====")
+        print(diagnosis)
+
         print("\n===== AI INVESTIGATION RESULTS =====")
 
         for item in agent_result.get("investigations", []):

@@ -1586,48 +1586,6 @@ def execute_investigation(tool_name, arguments=None, health_report=None):
         return {"status": "failed", "tool": tool_name,
                 "reason": f"{type(error).__name__}: {str(error)[:300]}"}
 
-def get_repair_recommendation(system_data, investigation_result):
-
-    prompt = f"""
-    You are AutoHeal AI, a Windows infrastructure assistant.
-
-    SYSTEM INFORMATION:
-    {json.dumps(system_data, indent=2)}
-
-    INVESTIGATION RESULTS:
-    {json.dumps(investigation_result, indent=2)}
-
-    Analyze the issue and provide a repair recommendation.
-
-    Rules:
-    1. Explain the likely cause of the issue.
-    2. Recommend a safe repair action if appropriate.
-    3. Explain the possible impact of the action.
-    4. Mention any risks.
-    5. If there is insufficient information, recommend further investigation.
-    6. Never recommend terminating Windows critical processes.
-    7. Do not claim that any repair has been executed.
-
-    Return your response in clear, simple language.
-    """
-
-    reply = ai_engine.request_text(
-        client,
-        [
-            {
-                "role": "system",
-                "content": "You are a careful infrastructure diagnosis and repair recommendation agent."
-            },
-            {
-                "role": "user",
-                "content": prompt
-            }
-        ],
-        purpose="repair_recommendation", temperature=0.2, max_tokens=600,
-        reraise=True,
-    )
-
-    return reply["data"]
 def build_manual_review_fallback(reason, root_cause="Decision could not be completed safely."):
     """
     Safe default decision. Used whenever the AI's answer cannot be
@@ -1656,105 +1614,10 @@ def parse_decision_json(text):
     return ai_engine.parse_json_object(text)
 
 
-def decide_healing_action(system_data, investigations):
-    """
-    AI decision engine:
-    Evaluates system conditions and investigation results,
-    then selects a safe next action.
-    """
-
-    decision_prompt = f"""
-You are the decision-making engine of AutoHeal AI.
-
-Your job is to decide the most appropriate next action
-based on the system information and investigation results.
-
-SYSTEM INFORMATION:
-{json.dumps(system_data, indent=2)}
-
-INVESTIGATION RESULTS:
-{json.dumps(investigations, indent=2)}
-
-AVAILABLE ACTIONS:
-
-1. close_approved_brave
-   - Close Brave windows normally when RAM usage exceeds {RAM_THRESHOLD}%.
-   - The user has explicitly authorized this specific action.
-   - Only select this when Brave processes are present in the evidence.
-   - Never force-terminate Brave.
-
-2. reduce_process_priority
-   - Reduce the priority of an eligible CPU-heavy application.
-   - Only select when CPU usage exceeds {CPU_THRESHOLD}%.
-   - Select a process identified by analyze_high_cpu.
-   - Return its exact PID and process name.
-   - Never select protected Windows processes.
-
-   enable_efficiency_mode is the same kind of target (exact PID and name from
-   analyze_high_cpu): Windows Efficiency Mode for long-running background work.
-
-3. temp_cleanup
-   - Suggest cleaning eligible temporary files.
-   - This action always requires separate explicit approval.
-
-4. manual_review
-   - Recommend human review when safe automatic repair is unsuitable.
-
-5. no_action
-   - Use when no repair is necessary.
-
-RULES:
-- Never invent system information.
-- Never terminate Windows system processes or antivirus services.
-- Only choose close_approved_brave if RAM is above {RAM_THRESHOLD}% and Brave is present.
-- Do not select it if the investigation evidence does not identify Brave.
-- If evidence is insufficient, choose manual_review.
-- Return ONLY valid JSON.
-
-Use exactly this JSON structure:
-
-{{
-    "issue": "main detected issue",
-    "root_cause": "likely explanation based on evidence",
-    "selected_action": "close_approved_brave, reduce_process_priority, enable_efficiency_mode, disable_startup_app, disable_background_app, apply_browser_memory_settings, temp_cleanup, manual_review, or no_action",
-    "target_pid": null,
-    "target_process": null,
-    "reason": "why this action was selected",
-    "risk_level": "low, medium, or high",
-    "requires_approval": true
-}}
-"""
-
-    reply = ai_engine.request_json(
-        client,
-        [
-            {
-                "role": "system",
-                "content": "You are a cautious AI infrastructure healing decision engine."
-            },
-            {
-                "role": "user",
-                "content": decision_prompt
-            }
-        ],
-        purpose="cpu_ram_decision", temperature=0.1, max_tokens=500,
-        reraise=True,
-    )
-
-    if reply["status"] != "completed":
-        return build_manual_review_fallback(
-            f"Automatic repair blocked: {reply['error']}"
-        )
-    decision = reply["data"]
-
-    return validate_decision(decision, system_data, investigations)
-
-
 def validate_decision(decision, system_data, investigations, attempted_actions=()):
     """
     Python safety validation of ONE AI decision.
-    Shared by decide_healing_action (single) and
-    decide_healing_actions (multiple).
+    Used by decide_healing_actions and the dashboard decision review.
     """
 
     # Validate the AI's selected action.

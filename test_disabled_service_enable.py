@@ -585,6 +585,8 @@ def render_card(ai_result):
     source = (PROJECT / "dashboard" / "app.py").read_text(encoding="utf-8")
     func = next(node for node in ast.parse(source).body
                 if isinstance(node, ast.FunctionDef) and node.name == "render_os_finding")
+    button_helper = next(node for node in ast.parse(source).body
+                         if isinstance(node, ast.FunctionDef) and node.name == "action_button")
     script = f'''
 import sys, json, threading
 sys.path.insert(0, {str(PROJECT)!r})
@@ -594,6 +596,9 @@ from dashboard.os_repairs import (DECISION_SOURCE_LABELS, enable_service_ai_advi
     os_repair_button_keys, service_evaluation_view, service_failure_memory_view,
     service_start_outcome_lines, service_start_path)
 _REPAIR_LOCK = threading.Lock()
+from healing.read_only import read_only_enabled
+READ_ONLY_BUTTON_HELP = "read-only"
+{ast.get_source_segment(source, button_helper)}
 def _fail(*a, **k): raise AssertionError("backend call during render")
 def administrator_status(): return {{"is_admin": True}}
 get_or_run_os_ai_investigation = explain_os_issue = execute_pending = reject_pending = _fail

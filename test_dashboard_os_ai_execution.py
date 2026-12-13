@@ -67,10 +67,12 @@ class DashboardOSAIExecutionTests(unittest.TestCase):
         tree = ast.parse(source)
         render = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
                       and node.name == "render_os_finding")
+        # Drawn through action_button(container, label, ...) so read-only mode can
+        # disable it; the label is its second argument.
         button = next(node for node in ast.walk(render) if isinstance(node, ast.Call)
-                      and isinstance(node.func, ast.Attribute) and node.func.attr == "button"
-                      and node.args and isinstance(node.args[0], ast.Constant)
-                      and node.args[0].value == "Execute Approved Repair")
+                      and isinstance(node.func, ast.Name) and node.func.id == "action_button"
+                      and len(node.args) > 1 and isinstance(node.args[1], ast.Constant)
+                      and node.args[1].value == "Execute Approved Repair")
         parent_if = next(node for node in ast.walk(render) if isinstance(node, ast.If)
                          and button in list(ast.walk(node.test)))
         self.assertTrue(any(isinstance(node, ast.Call)
